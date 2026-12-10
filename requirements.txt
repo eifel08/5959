@@ -1,0 +1,6 @@
+opencv-python-headless>=4.8
+numpy>=1.24
+# optional: live screen capture with --screen
+# mss>=9.0
+# tests
+pytest>=7
