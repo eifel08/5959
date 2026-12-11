@@ -104,3 +104,47 @@ def test_new_refs_cause_no_false_hits_in_frame_one(det):
     res = det.detect(load_image(FRAME))
     for item in ("bag", "tape", "phoneBookLock", "phoneBook"):
         assert res["summary"][item]["found"] == 0
+
+
+FRAME3 = LAB / "frames" / "frame_13-28-42.webp"
+
+
+def test_background_frame_removes_lighting_changes(det):
+    """Frame 3 has different lighting (door open, lit right bench). With it
+    learned as a background frame, only the real item areas change."""
+    blobs = change_blobs(det.foreground(load_image(FRAME3)))
+    assert len(blobs) == 4
+    assert all(b.bbox[0] < 1200 for b in blobs)          # nothing on the lit right side
+    plain = Detector.from_config(str(LAB))
+    plain.background_frames = []
+    plain._state_cache = None
+    assert len(change_blobs(plain.foreground(load_image(FRAME3)))) > 4
+
+
+def test_third_real_frame(det):
+    """Frame 3 (trained): bag with a cocaine bag on top, bomb + red bag in the
+    floor pile, phoneBook on the floor, bags on the left table; the object in
+    the sack stays unidentified. (The yellow bag under the bomb is hidden.)"""
+    res = det.detect(load_image(FRAME3))
+    found = {k: v["found"] for k, v in res["summary"].items()}
+    assert found["bag"] == 1 and found["bomb"] == 1 and found["phoneBook"] == 1
+    assert 4 <= found["cocaine bag"] <= 6
+    assert found["tape"] == 0 and found["tapeBox"] == 0
+    for d in res["detections"]:
+        if d["item"] != "phoneBookLock":
+            assert d["bbox_xyxy"][0] < 1200                  # no hits in the lit area
+    unknown = [c for c in res["changes"] if c["kind"] == "unidentified"]
+    assert len(unknown) == 1
+    x0, y0, x1, y1 = unknown[0]["bbox_xyxy"]
+    assert 600 <= x0 <= 700 and y0 < 50                  # the object in the sack
+
+
+def test_add_background_frame(tmp_path):
+    room = tmp_path / "lab"
+    shutil.copytree(LAB, room)
+    rel = make_camera_ref.main(["--config", str(room), "--frame", str(room / "frames" / FRAME.name),
+                                "--add-background", "--exclude", "300,80,1600,700"])
+    cfg = json.loads((room / "room.json").read_text(encoding="utf-8"))
+    entry = next(b for b in cfg["background_frames"] if b["image"] == rel)
+    assert entry["exclude"] == [[300, 80, 1600, 700]]
+    assert len(Detector.from_config(str(room)).background_frames) == 2

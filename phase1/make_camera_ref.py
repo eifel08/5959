@@ -10,6 +10,12 @@ Step 2, save blob N as a reference for an item (updates room.json):
     ... --blob 2 --item tapeBoxClosed             # Open/Closed naming applies
     ... --blob 4 --item cocaineBag --variant blue --bbox 1380,530,1460,650
         (--bbox keeps only part of a blob, e.g. one of two touching items)
+    ... --blob 3 --item bag --exclude 438,245,560,318
+        (--exclude leaves a part out, e.g. a cocaine bag lying on top; repeatable)
+
+Step 3 (optional), teach the room this frame's lighting: everything outside the
+boxes is empty room, so lamp light / reflections seen there stop being "changes":
+    ... --add-background --exclude 340,180,730,560 --exclude 850,515,1115,765
     ... --item phoneBookLock --bbox 385,335,420,360
         (no --blob: small items below the blob size; changed pixels inside the box)
 
@@ -38,12 +44,19 @@ def main(argv=None):
     ap.add_argument("--item", help="item name as in room.json (e.g. bomb, tapeBoxClosed)")
     ap.add_argument("--variant", help="variant name (e.g. yellow) for items with variants")
     ap.add_argument("--bbox", help="x0,y0,x1,y1: keep only this part of the blob")
+    ap.add_argument("--exclude", action="append", default=[],
+                    help="x0,y0,x1,y1: leave this part out (e.g. another item lying on top); repeatable")
+    ap.add_argument("--add-background", action="store_true",
+                    help="remember this frame as empty room outside the --exclude boxes "
+                         "(boxes around every item / unknown object in it)")
     ap.add_argument("--preview", default="blobs_preview.png")
     args = ap.parse_args(argv)
 
     room = Path(args.config)
     cfg_path = room / "room.json" if room.is_dir() else room
     room = cfg_path.parent
+    if args.add_background:
+        return add_background(args, room, cfg_path)
     det = Detector.from_config(str(cfg_path))
     frame = load_image(args.frame)
     fg = det.foreground(frame)
@@ -90,6 +103,9 @@ def main(argv=None):
 
 
 def save(args, frame, fg, mask, room, cfg_path):
+    for box in args.exclude:
+        ex0, ey0, ex1, ey1 = map(int, box.split(","))
+        mask[ey0:ey1, ex0:ex1] = 0
     ys, xs = np.nonzero(mask)
     if len(xs) == 0:
         sys.exit("nothing left inside --bbox")
@@ -120,6 +136,24 @@ def save(args, frame, fg, mask, room, cfg_path):
     target.setdefault("camera_refs", []).append(rel)
     cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     print(f"saved {rel} ({rgba.shape[1]}x{rgba.shape[0]}) and added it to {cfg_path.name}")
+    return rel
+
+
+def add_background(args, room, cfg_path):
+    if not args.exclude:
+        sys.exit("--add-background needs an --exclude box around every item / unknown object")
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    frame = Path(args.frame).resolve()
+    try:
+        rel = frame.relative_to(room.resolve()).as_posix()
+    except ValueError:
+        sys.exit("put the frame inside the room folder (e.g. frames/) first")
+    boxes = [list(map(int, b.split(","))) for b in args.exclude]
+    bgs = [b for b in cfg.get("background_frames", []) if b["image"] != rel]
+    bgs.append({"image": rel, "exclude": boxes})
+    cfg["background_frames"] = bgs
+    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    print(f"{rel}: empty room outside {len(boxes)} box(es); saved in {cfg_path.name}")
     return rel
 
 

@@ -112,8 +112,28 @@ python phase1/make_camera_ref.py --config rooms/don_pablo/lab --frame frame.webp
 python phase1/make_camera_ref.py --config rooms/don_pablo/lab --frame frame.webp --blob 4 --item cocaineBag --variant blue --bbox 1380,530,1460,650
 ```
 
+Two more options for cutting references: `--bbox x0,y0,x1,y1` keeps only part of a blob, and
+`--exclude x0,y0,x1,y1` (repeatable) leaves a part out, e.g. a cocaine bag lying on top of the bag:
+
+```bash
+python phase1/make_camera_ref.py --config rooms/don_pablo/lab --frame frame.webp --blob 3 --item bag --exclude 436,243,562,320
+```
+
 The output's `changes` list shows every blob and whether it was identified. The more camera
 references each item has (different poses and places in the room), the better.
+
+5. **Lighting learned from a frame (background frames):** a lamp, an open door or a reflection
+   can make parts of the room look "changed" with nothing there. After training on a frame, tell
+   the room where the items were in it (`--exclude` boxes around every item and unknown object);
+   everything else in that frame counts as empty room under that lighting:
+
+```bash
+python phase1/make_camera_ref.py --config rooms/don_pablo/lab --frame rooms/don_pablo/lab/frames/frame.webp --add-background --exclude 340,180,730,560 --exclude 850,515,1115,765
+```
+
+   A change is then reported only where the frame also differs from that learned background, so
+   an item later put in a "learned-empty" spot is still found. The frame must be inside the room
+   folder (e.g. `frames/`). It is saved under `background_frames` in `room.json`.
 
 ### Room state zones
 
@@ -195,6 +215,19 @@ python -m pytest -q phase1/tests
   camera references from this frame, all items except phoneBook are found, and the unknown floor
   object is reported as unidentified. Frame 1 is still correct, with no false bag, tape or lock
   (a held-out check for the new references).
+- **Third real frame** (`frame_13-28-42`, door open, different lighting: a coloured lamp lights
+  the right bench). Held-out first, with only the earlier references: the lighting change made the
+  whole right side look "changed", and the bag on the left table was read as several red cocaine
+  bags. The bomb and the pile's red bag were found. Changes made: lighting compensation (a change
+  must survive local brightness normalisation), tolerance for 1 px misalignment, this frame learned
+  as a background frame, and camera references cut for phoneBook, bag, bomb and 3 cocaine bags.
+  After training: bag, bomb, phoneBook, and 4 of the 6 cocaine bags (the bag on top of the bag,
+  the red one in the floor pile, 2 on the lower-left table); the object in the sack is reported as
+  unidentified. Not found: the yellow bag (hidden under the bomb, only a sliver shows) and one
+  bag on the left table (its dark-blue body barely differs from the dark table). Held-out
+  numbers with the new code but without this frame's training are still poor (8 "cocaine bags",
+  mostly wrong), so **new lighting conditions need at least one trained frame.** Frames 1 and 2
+  are still correct.
 - **Deep shadows** (under the bag) are much darker than normal shadows and stay part of the
   object's blob. Smoothness-based removal was tried, but it also hollowed out flat dark objects, so it was dropped.
 - **Tiny items** (the phoneBookLock is ~23×16 px in this view) are only matched against blobs of
@@ -204,10 +237,9 @@ python -m pytest -q phase1/tests
   rotations, mirrored and resized. Found: 2 touching yellow bags as 2, the bomb, and 2 of the 3 blue bags.
   Missed: a blue bag lying 40 % *under* another on the bright floor. Its pale body is close to the
   floor colour, so little of it registers as changed. It is reported as an unidentified object
-  instead of being lost. No false detections. About 6–9 s per frame on 4 CPU cores.
-- **Items without camera references yet** (red bags, bag, phoneBook, phoneBookLock, tape,
-  tapeBox open) still rely on phone photos and will often be reported as unidentified until a
-  camera reference exists.
+  instead of being lost. No false detections. About 6–9 s per frame on 4 CPU cores (real frames with many items: 20–40 s).
+- **Items without camera references yet** (only tapeBox open now) still rely on phone photos and
+  will often be reported as unidentified until a camera reference exists.
 - **Moved furniture or people** show up as changes too. Very large changes are reported as
   `large_change` and not identified.
 - `--template-pass` (experimental, off by default): a colour-template search for items below

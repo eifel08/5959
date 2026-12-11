@@ -33,7 +33,8 @@ _POOL = ThreadPoolExecutor(max_workers=os.cpu_count() or 4)   # OpenCV releases 
 MIN_BLOB_FRAC = 0.0004     # ignore changes smaller than this fraction of the frame
 LARGE_BLOB_FRAC = 0.06     # bigger than this: a person / moved furniture, not identified
 GROUP_GAP = 25             # px: fragments closer than this are one blob
-CAMERA_SCALES = np.geomspace(0.7, 1.4, 6)   # size range for camera references
+CAMERA_SCALES = (0.7, 0.8, 0.9, 1.0, 1.12, 1.25, 1.4)   # fixed cameras: true size most likely
+COARSE_SLACK = 0.1          # coarse search keeps near misses; the fine search decides
 PHOTO_AREA_RATIOS = (0.4, 0.6, 0.85, 1.1)   # phone refs: object area / blob area
 ANGLES = range(0, 360, 30)
 ACCEPT_CAMERA = 0.70       # minimum placement score, camera references
@@ -44,6 +45,8 @@ STRONG_NCC = 0.75          # appearance correlation that counts as strong
 MIN_NEW = 0.3              # share that must be not yet explained by another placement
 MIN_COLOR = 0.2            # colour similarity needed for coloured references
 MAX_PER_BLOB = 8
+AREA_BONUS = 0.1           # rank bonus for the share of the blob a placement explains
+REFINE_TOP = 3             # references refined per step
 SAME_PLACE_IOU = 0.6       # a placement overlapping an earlier one of the same item this much is a duplicate
 SEARCH_SIDE = 60           # blobs are searched at about this size (px, longest side)
 GOOD_ENOUGH = 0.75         # camera-ref score that skips the slower phone-photo search
@@ -174,17 +177,32 @@ def explain_blob(blob: Blob, scene: np.ndarray, refs: list, cache: dict):
                 if res is None:
                     return None
                 sc, xx, yy, tw, th, m, ncc_v, cov_v = res
-                final, _ = _final(r, sc, crop, xx, yy, tw, th, m)
+                final, _ = _final(r, sc, crop, xx, yy, tw, th, m, slack=COARSE_SLACK)
                 if final is None:
                     return None
                 return (final, sc, r, ang, s, xx, yy, tw, th, m, ncc_v, cov_v)
 
-            for res in _POOL.map(run, jobs):
-                if res is not None and (best is None or res[0] > best[0]):
-                    best = res
+            found = [res for res in _POOL.map(run, jobs) if res is not None]
+            # refine the best few references; keep the best that truly passes
+            top, seen = [], set()
+            for res in sorted(found, key=lambda t: -_rank(t, remaining, rem_area)):
+                if id(res[2]) not in seen:
+                    seen.add(id(res[2]))
+                    top.append(res)
+                if len(top) == REFINE_TOP:
+                    break
+            for res in top:
+                if best is not None and _rank(res, remaining, rem_area) <= \
+                        _rank(best, remaining, rem_area) - COARSE_SLACK:
+                    break
+                ref_best = _refine(res, crop, full, remaining, rem_area)
+                if _final(ref_best[2], ref_best[1], crop, *ref_best[5:10])[0] is None:
+                    continue
+                if best is None or _rank(ref_best, remaining, rem_area) > \
+                        _rank(best, remaining, rem_area):
+                    best = ref_best
         if best is None:
             break
-        best = _refine(best, crop, full, remaining, rem_area)
         final, sc, r, ang, s, xx, yy, tw, th, m, ncc_v, cov_v = best
         col = color_similarity(r.hist, hue_hist(crop[yy:yy + th, xx:xx + tw], m))
         placed = np.zeros_like(remaining)
@@ -213,6 +231,15 @@ def explain_blob(blob: Blob, scene: np.ndarray, refs: list, cache: dict):
     rem0 = cv2.morphologyEx((rem0 > 0).astype(np.uint8), cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
     leftover = (rem0[y0 - cy0:y1 - cy0, x0 - cx0:x1 - cx0] > 0) & (blob.mask > 0)
     return placements, leftover.astype(np.uint8) * 255
+
+
+def _rank(res, remaining, rem_area):
+    """Order of greedy placement: score, plus a bonus for explaining more of
+    what is still unexplained (one big item before small ones that would
+    only cover parts of it)."""
+    xx, yy, tw, th, m = res[5:10]
+    new = float((remaining[yy:yy + th, xx:xx + tw] * (m > 0)).sum())
+    return res[0] + AREA_BONUS * new / max(1.0, rem_area)
 
 
 def _score_template(r, img, msk, f, crop, full, remaining, rem_area):
@@ -252,14 +279,14 @@ def _score_template(r, img, msk, f, crop, full, remaining, rem_area):
     return float(score[yy, xx]), xx, yy, tw, th, m, float(ncc[yy, xx]), float(cover[yy, xx])
 
 
-def _final(r, sc, crop, xx, yy, tw, th, m):
+def _final(r, sc, crop, xx, yy, tw, th, m, slack=0.0):
     """Colour-weighted score, or (None, col) if the placement is not acceptable."""
     from detect import color_similarity, hue_hist
     col = color_similarity(r.hist, hue_hist(crop[yy:yy + th, xx:xx + tw], m))
     if r.hist is not None and col < MIN_COLOR:
         return None, col
     final = sc * (0.75 + 0.25 * col)
-    if final < (ACCEPT_CAMERA if r.camera else ACCEPT_PHOTO):
+    if final < (ACCEPT_CAMERA if r.camera else ACCEPT_PHOTO) - slack:
         return None, col
     return final, col
 

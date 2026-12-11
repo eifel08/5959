@@ -73,6 +73,12 @@ TEMPLATE_MIN_SIDE = 18     # px at template resolution; smaller is unreliable
 FG_THRESH = 30             # colour change vs room-state image = "something new"
 SHADOW_CHROMA = 0.035      # darker but same colour => shadow, not an object
 CHROMA_FG = 0.03           # colour-tone change that counts as new on its own
+EDGE_MARGIN = 6            # px (state resolution) ignored next to image borders / overlays
+ALIGN_TOL = 1              # px (at state resolution) of misalignment tolerated
+LIGHT_WINDOW = 61          # px window for local lighting compensation (state resolution)
+BACKGROUND_PAD = 15        # px (frame) added around item boxes of background frames
+OBJECT_FRAC = 0.4          # share of lighting-proof pixels that makes a changed region an object
+NORM_THRESH = 30           # change needed after lighting compensation (128 = local mean)
 SHADOW_MIN_RATIO = 0.55    # darker than this is a dark object, not a shadow
 SMALL_BLOB_FRAC = 0.00006   # smallest change checked against small camera references
 SMALL_REF_AREA = 1500       # px: camera references this small count as small items
@@ -281,21 +287,54 @@ def rotated_quad(shape, angle, scale, center):
     return (pts @ R.T) * scale + np.float32(center)
 
 
+def _envelope_diff(cur: np.ndarray, bg: np.ndarray, r: int) -> np.ndarray:
+    """Per-pixel difference to the *closest* background value within radius r
+    (per channel), max over channels. Tolerates small misalignment at edges."""
+    k = np.ones((2 * r + 1, 2 * r + 1), np.uint8)
+    hi, lo = cv2.dilate(bg, k), cv2.erode(bg, k)
+    return np.maximum(np.maximum(cur - hi, lo - cur), 0).max(axis=2)
+
+
+def _local_norm(img: np.ndarray, size: int) -> np.ndarray:
+    """Divide each channel by its local mean: cancels lighting that changes
+    slowly across the room (a lamp, a coloured light, an open door)."""
+    return img / (cv2.blur(img, (size, size)) + 1.0) * 128.0
+
+
 def foreground_mask(cur: np.ndarray, bg: np.ndarray, use: np.ndarray,
                     raw_out: list | None = None) -> np.ndarray:
     """uint8 mask of pixels that differ from the background image (both float
     BGR, exposure-normalised). A pixel is new if its brightness/colour changed
-    a lot, or if its colour *tone* changed (grey object on beige floor).
-    Shadows (darker, same tone) are not foreground."""
-    d = np.abs(cur - bg).max(axis=2)
+    a lot, or if its colour *tone* changed (grey object on beige floor), AND it
+    still differs after local lighting compensation. Shadows (darker, same
+    tone) and 1-2 px misalignment at edges are not foreground."""
+    d = _envelope_diff(cur, bg, ALIGN_TOL)
     sc, sb = cur.sum(axis=2) + 1, bg.sum(axis=2) + 1
     ratio = sc / sb
     chroma = np.abs(cur / sc[..., None] - bg / sb[..., None]).max(axis=2)
     bright = np.minimum(sc, sb) > 3 * 45            # tone is unreliable in the dark
     shadow = (ratio > SHADOW_MIN_RATIO) & (ratio < 0.92) & (chroma < SHADOW_CHROMA)
     if raw_out is not None:   # every pixel over a threshold, before any filtering
-        raw_out.append(((d > FG_THRESH) | (chroma > CHROMA_FG)).astype(np.uint8) * 255)
-    fg = (((d > FG_THRESH) & ~shadow) | ((chroma > CHROMA_FG) & bright)) & use
+        raw = (np.abs(cur - bg).max(axis=2) > FG_THRESH) | (chroma > CHROMA_FG)
+        raw_out.append(raw.astype(np.uint8) * 255)
+    changed = ((d > FG_THRESH) & ~shadow) | ((chroma > CHROMA_FG) & bright)
+    # lighting check: still different once both images are locally normalised?
+    cn, bn = _local_norm(cur, LIGHT_WINDOW), _local_norm(bg, LIGHT_WINDOW)
+    dn = _envelope_diff(cn, bn, ALIGN_TOL)
+    changed &= use
+    strong = changed & (dn > NORM_THRESH)
+    # a changed region where most pixels survive lighting compensation is an
+    # object: keep it whole (a uniform object's interior normalises away).
+    # Elsewhere (mostly lighting) keep only the lighting-proof pixels.
+    fg = strong.copy()
+    comp = cv2.morphologyEx(changed.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    n, lab = cv2.connectedComponents(comp)
+    if n > 1:
+        tot = np.bincount(lab.ravel(), minlength=n)
+        good = np.bincount(lab.ravel(), weights=strong.ravel().astype(float), minlength=n)
+        whole = good / np.maximum(tot, 1) >= OBJECT_FRAC
+        whole[0] = False
+        fg |= whole[lab] & changed
     fg = fg.astype(np.uint8) * 255
     fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
@@ -321,6 +360,7 @@ class Detector:
         self.variant_expected: dict[tuple[str, str], int] = {}
         self.display: dict[str, str] = {}                   # item -> display name
         self.states: dict[str, str] = {}                    # label -> path
+        self.background_frames: list = []                   # (path, item boxes in that frame)
         self.ignore_regions: list = []
         self.escape_room: str | None = None
         self.room: str | None = None
@@ -358,6 +398,15 @@ class Detector:
     def add_state(self, label: str, path: str):
         self.states[label] = str(path)
 
+    def add_background_frame(self, path: str, exclude=()):
+        """A real frame (e.g. one used for training) whose areas outside the
+        `exclude` boxes (x0,y0,x1,y1 in that frame's pixels: items, unknown
+        objects) show the empty room under that frame's lighting. A change is
+        then only reported where the scene also differs from it, which removes
+        lighting effects (lamps, reflections) learned from that frame."""
+        self.background_frames.append((str(path), [list(map(int, b)) for b in exclude]))
+        self._state_cache = None
+
     @classmethod
     def from_config(cls, cfg_path: str) -> "Detector":
         cfg_path = Path(cfg_path)
@@ -394,6 +443,8 @@ class Detector:
                 det.set_expected(item, max(int(it["count"]), det.expected.get(item, 0)))
         for label, p in cfg.get("states", {}).items():
             det.add_state(label, str(base_dir / p))
+        for bf in cfg.get("background_frames", []):
+            det.add_background_frame(str(base_dir / bf["image"]), bf.get("exclude", []))
         return det
 
     # ---- reference sanity checks (before looking at the room)
@@ -605,19 +656,32 @@ class Detector:
         for lb in labels[1:]:
             w, v, _ = self._align_to(load_image(self.states[lb]), b_kps, b_desc, base_img.shape, bf)
             imgs[lb] = (w, v)
-        self._state_cache = (labels, base_img.shape, b_kps, b_desc, ignore, imgs)
+        backs = []
+        for path, boxes in self.background_frames:
+            img = load_image(path)
+            empty = np.full(img.shape[:2], 255, np.uint8)
+            pad = BACKGROUND_PAD
+            for x0, y0, x1, y1 in boxes:
+                empty[max(0, y0 - pad):max(0, y1 + pad), max(0, x0 - pad):max(0, x1 + pad)] = 0
+            w, v, H = self._align_to(img, b_kps, b_desc, base_img.shape, bf)
+            e = cv2.warpPerspective(empty, H, (base_img.shape[1], base_img.shape[0]),
+                                    flags=cv2.INTER_NEAREST)
+            backs.append((w, np.minimum(v, e)))
+        self._state_cache = (labels, base_img.shape, b_kps, b_desc, ignore, imgs, backs)
         return self._state_cache
 
     def compare_states(self, scene_bgr) -> dict | None:
         if not self.states:
             return None
         bf = cv2.BFMatcher(cv2.NORM_L2)
-        labels, bshape, b_kps, b_desc, ignore, raw = self._state_base()
+        labels, bshape, b_kps, b_desc, ignore, raw, backs = self._state_base()
 
         def prep(bgr, valid):
             """Blurred float BGR, exposure-normalised per channel, + usable mask."""
             x = cv2.GaussianBlur(bgr, (5, 5), 0).astype(np.float32)
-            use = (valid > 128) & (ignore > 0)
+            # stay clear of the image border / ignored overlays (warp and blur artefacts)
+            use = cv2.erode(((valid > 128) & (ignore > 0)).astype(np.uint8),
+                            np.ones((2 * EDGE_MARGIN + 1, 2 * EDGE_MARGIN + 1), np.uint8)) > 0
             for c in range(3):
                 med = np.median(x[:, :, c][use]) if use.any() else 128.0
                 x[:, :, c] *= 128.0 / max(med, 1.0)
@@ -693,8 +757,16 @@ class Detector:
             bg[sel] = imgs[zo["matches"]][sel]
         raw = []
         size = (scene_bgr.shape[1], scene_bgr.shape[0])
-        res["_foreground"] = cv2.warpPerspective(foreground_mask(cur, bg, cur_use, raw), H_back,
-                                                 size, flags=cv2.INTER_NEAREST)
+        fg = foreground_mask(cur, bg, cur_use, raw)
+        for b_img, b_valid in backs:   # learned empty areas: must differ from those too
+            both = np.minimum(b_valid, cur_valid)      # same area -> same exposure scaling
+            bimg, buse = prep(b_img, both)
+            cur_b, _ = prep(cur_raw, both)
+            fg_b = foreground_mask(cur_b, bimg, buse)
+            fg[(fg_b == 0) & buse] = 0
+        if backs:
+            fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        res["_foreground"] = cv2.warpPerspective(fg, H_back, size, flags=cv2.INTER_NEAREST)
         res["_raw_diff"] = cv2.warpPerspective(raw[0], H_back, size, flags=cv2.INTER_NEAREST)
         return res
 
@@ -739,7 +811,8 @@ class Detector:
                                           color=p.color, confidence=float(conf)))
             rec["identified"] = [p.ref.display for p in placements]
             left = int((leftover > 0).sum())
-            if left > max(0.35 * b.area, MIN_UNKNOWN_FRAC * H * W):
+            # nothing fits at all -> always ask; part fits -> ask if the rest is big
+            if left > 0.35 * b.area and (not placements or left > MIN_UNKNOWN_FRAC * H * W):
                 rec["kind"] = "unidentified" if not placements else "partly_identified"
                 if placements:   # leftover still big: report it too
                     changes.append(dict(rec))
@@ -762,6 +835,12 @@ class Detector:
                 if not fit:
                     continue
                 placements, _ = explain_blob(b, scene, fit, cache)
+                # a small blob holds at most one copy of an item: keep the best
+                one = {}
+                for p in placements:
+                    if p.ref.item not in one or p.score > one[p.ref.item].score:
+                        one[p.ref.item] = p
+                placements = list(one.values())
                 for p in placements:
                     accepted.append(Candidate(p.ref, "change+camera_ref", p.polygon, p.score,
                                               color=p.color, confidence=float(p.score * 0.7)))
@@ -964,6 +1043,8 @@ def draw(scene_bgr: np.ndarray, result: dict) -> np.ndarray:
     t = max(2, round(max(out.shape[:2]) / 600))
 
     def label_at(text, x, y, col):
+        tw = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, 0.45 * t, t + 2)[0][0]
+        x = max(0, min(int(x), out.shape[1] - tw - 4))     # keep the label inside the image
         y = max(15, y)
         cv2.putText(out, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.45 * t, (0, 0, 0), t + 2, cv2.LINE_AA)
         cv2.putText(out, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.45 * t, col, t, cv2.LINE_AA)

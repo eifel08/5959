@@ -14,7 +14,9 @@
           ],
           "count": 5,
           "camera_refs": [
-            "refs_camera/cocaineBag_blue_1.png"
+            "refs_camera/cocaineBag_blue_1.png",
+            "refs_camera/cocaineBag_blue_2.png",
+            "refs_camera/cocaineBag_blue_3.png"
           ]
         },
         {
@@ -37,7 +39,8 @@
           "camera_refs": [
             "refs_camera/cocaineBag_red_camera_1.png",
             "refs_camera/cocaineBag_red_1.png",
-            "refs_camera/cocaineBag_red_2.png"
+            "refs_camera/cocaineBag_red_2.png",
+            "refs_camera/cocaineBag_red_3.png"
           ]
         }
       ]
@@ -67,7 +70,8 @@
       ],
       "count": 1,
       "camera_refs": [
-        "refs_camera/bag_1.png"
+        "refs_camera/bag_1.png",
+        "refs_camera/bag_2.png"
       ]
     },
     {
@@ -77,7 +81,8 @@
       ],
       "count": 1,
       "camera_refs": [
-        "refs_camera/bomb_1.png"
+        "refs_camera/bomb_1.png",
+        "refs_camera/bomb_2.png"
       ]
     },
     {
@@ -87,7 +92,10 @@
         "refs/phoneBook_back.jpg",
         "refs/phoneBook_side.png"
       ],
-      "count": 1
+      "count": 1,
+      "camera_refs": [
+        "refs_camera/phoneBook_1.png"
+      ]
     },
     {
       "name": "phoneBookLock",
@@ -140,5 +148,42 @@
       0.99,
       0.955
     ]
+  ],
+  "background_frames": [
+    {
+      "image": "frames/frame_13-28-42.webp",
+      "exclude": [
+        [
+          620,
+          0,
+          730,
+          110
+        ],
+        [
+          340,
+          180,
+          730,
+          560
+        ],
+        [
+          160,
+          400,
+          440,
+          690
+        ],
+        [
+          850,
+          515,
+          1115,
+          765
+        ],
+        [
+          1615,
+          315,
+          1685,
+          380
+        ]
+      ]
+    }
   ]
 }
