@@ -16,7 +16,7 @@ One folder per room: `rooms/<escape_room>/<room>/` with `room.json`, `refs/` and
 
 | Escape room | Room | Folder |
 |---|---|---|
-| don pablo | lab | `rooms/don_pablo/lab/` |
+| don pablo | lab | `rooms/don_pablo/lab/` (items: cocaine bag ×17, tapeBox, bag, bomb, phoneBook, phoneBookLock, tape — 1 each) |
 
 ```bash
 python phase1/detect.py --image frame.png --config rooms/don_pablo/lab
@@ -101,6 +101,11 @@ python -m pytest -q phase1/tests
   orange cast, blur and JPEG compression. Blue bags, the tapeBox and the VHS tape were found
   reliably down to about 110–150 px wide. **Red bags were not found** by feature matching.
   Below about 100 px, nothing was found. Real frames with the items in place are needed to confirm.
+- **First real frame** (`rooms/don_pablo/lab/frames/`, bomb + 2 bags in place, ~100–170 px each):
+  **nothing was identified**, with or without `--template-pass`. At that size and compression the
+  items have almost no fine texture, so phone-photo references don't match. Change detection against
+  the empty-room state images *does* find all the item locations (plus one unidentified object
+  next to the chest).
 - `--template-pass` (experimental, off by default): a colour-template search for items below
   their expected count, only inside regions that changed compared with the state images. It
   found some missed bags, but also gave wrong boxes, so it is opt-in.

@@ -69,6 +69,7 @@ FG_THRESH = 25             # grey-level change vs room-state image = "something 
 KP_OVERLAP_DUP = 0.25      # fraction of shared scene keypoints => same object
 SAME_ITEM_IOU_DUP = 0.70   # other view of the same item, box IoU
 OTHER_STATE_IOU_DUP = 0.30 # open vs closed view of the same object, box IoU
+LOOKALIKE_INLIERS = 25     # shared geometric matches before two items count as look-alikes
 CORNER_DUP = 0.15          # mean corner distance / ref diagonal => same object
 REF_MIN_SIDE = 300         # upscale small reference crops to at least this
 
@@ -367,7 +368,7 @@ class Detector:
                 dst = np.float32([b.kps[x.trainIdx].pt for x in m])
                 _, inl = cv2.findHomography(src, dst, cv2.RANSAC, 5.0)
                 n = int(inl.sum()) if inl is not None else 0
-                if n >= MIN_INLIERS:
+                if n >= LOOKALIKE_INLIERS:
                     flagged.add(pair)
                     reqs.append({
                         "type": "extra_angles",
