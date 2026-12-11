@@ -33,7 +33,12 @@
             "refs/cocaineBag_red.jpg",
             "refs/cocaineBag_red_side.jpg"
           ],
-          "count": 7
+          "count": 7,
+          "camera_refs": [
+            "refs_camera/cocaineBag_red_camera_1.png",
+            "refs_camera/cocaineBag_red_1.png",
+            "refs_camera/cocaineBag_red_2.png"
+          ]
         }
       ]
     },
@@ -44,7 +49,8 @@
       ],
       "count": 1,
       "camera_refs": [
-        "refs_camera/tapeBoxClosed_1.png"
+        "refs_camera/tapeBoxClosed_1.png",
+        "refs_camera/tapeBoxClosed_2.png"
       ]
     },
     {
@@ -59,7 +65,10 @@
       "refs": [
         "refs/bag.jpg"
       ],
-      "count": 1
+      "count": 1,
+      "camera_refs": [
+        "refs_camera/bag_1.png"
+      ]
     },
     {
       "name": "bomb",
@@ -86,14 +95,20 @@
         "refs/phoneBookLock.jpg",
         "refs/phoneBookLock_close.jpg"
       ],
-      "count": 1
+      "count": 1,
+      "camera_refs": [
+        "refs_camera/phoneBookLock_1.png"
+      ]
     },
     {
       "name": "tape",
       "refs": [
         "refs/tape.jpg"
       ],
-      "count": 1
+      "count": 1,
+      "camera_refs": [
+        "refs_camera/tape_1.png"
+      ]
     }
   ],
   "states": {

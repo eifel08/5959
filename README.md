@@ -129,6 +129,20 @@ python -m pytest -q phase1/tests
 - **First real frame** (`rooms/don_pablo/lab/frames/`): phone-photo matching identified nothing.
   With change detection + camera references cut from that frame, all 4 items are found (bomb,
   2 cocaine bags, tapeBox closed). That is circular, so it only shows the pipeline works.
+- **Second real frame** (`frame_11-38-35`, 11 items + 1 unknown object). Held-out first, using only
+  the references from frame 1: bomb, yellow bag and blue bag were found, and the 2 overlapping red
+  bags were found as 2 (via the red camera crop). Bag, tape and the moved tapeBox were missed or
+  wrong: the bag was mistaken for 3 red cocaine bags, and the tapeBox for a blue bag. After cutting
+  camera references from this frame, all items except phoneBook are found, and the unknown floor
+  object is reported as unidentified. Frame 1 is still correct, with no false bag, tape or lock
+  (a held-out check for the new references).
+- **Deep shadows** (under the bag) are much darker than normal shadows and stay part of the
+  object's blob. Smoothness-based removal was tried, but it also hollowed out flat dark objects, so it was dropped.
+- **Tiny items** (the phoneBookLock is ~23×16 px in this view) are only matched against blobs of
+  similar size and are never reported as unknown. With so few pixels, they're the least reliable.
+- `--debug-images` writes `1_raw_differences.png` (every changed pixel before filtering),
+  `2_filtered_differences.png` (blobs after removing shadows, ignored regions and specks) and
+  `annotated.png`.
 - **Semi-synthetic test:** camera references pasted into the empty room at new positions,
   rotations, mirrored and resized. Found: 2 touching yellow bags as 2, the bomb, and 2 of the 3 blue bags.
   Missed: a blue bag lying 40 % *under* another on the bright floor. Its pale body is close to the

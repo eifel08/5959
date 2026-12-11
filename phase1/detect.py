@@ -74,6 +74,8 @@ FG_THRESH = 30             # colour change vs room-state image = "something new"
 SHADOW_CHROMA = 0.035      # darker but same colour => shadow, not an object
 CHROMA_FG = 0.03           # colour-tone change that counts as new on its own
 SHADOW_MIN_RATIO = 0.55    # darker than this is a dark object, not a shadow
+SMALL_BLOB_FRAC = 0.00006   # smallest change checked against small camera references
+SMALL_REF_AREA = 1500       # px: camera references this small count as small items
 MIN_UNKNOWN_FRAC = 0.0005  # unexplained change bigger than this => ask what it is
 STATE_SIDE = 960           # state comparison / change detection resolution
 KP_OVERLAP_DUP = 0.25      # fraction of shared scene keypoints => same object
@@ -264,7 +266,8 @@ def rotated_quad(shape, angle, scale, center):
     return (pts @ R.T) * scale + np.float32(center)
 
 
-def foreground_mask(cur: np.ndarray, bg: np.ndarray, use: np.ndarray) -> np.ndarray:
+def foreground_mask(cur: np.ndarray, bg: np.ndarray, use: np.ndarray,
+                    raw_out: list | None = None) -> np.ndarray:
     """uint8 mask of pixels that differ from the background image (both float
     BGR, exposure-normalised). A pixel is new if its brightness/colour changed
     a lot, or if its colour *tone* changed (grey object on beige floor).
@@ -275,6 +278,8 @@ def foreground_mask(cur: np.ndarray, bg: np.ndarray, use: np.ndarray) -> np.ndar
     chroma = np.abs(cur / sc[..., None] - bg / sb[..., None]).max(axis=2)
     bright = np.minimum(sc, sb) > 3 * 45            # tone is unreliable in the dark
     shadow = (ratio > SHADOW_MIN_RATIO) & (ratio < 0.92) & (chroma < SHADOW_CHROMA)
+    if raw_out is not None:   # every pixel over a threshold, before any filtering
+        raw_out.append(((d > FG_THRESH) | (chroma > CHROMA_FG)).astype(np.uint8) * 255)
     fg = (((d > FG_THRESH) & ~shadow) | ((chroma > CHROMA_FG) & bright)) & use
     fg = fg.astype(np.uint8) * 255
     fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
@@ -671,9 +676,11 @@ class Detector:
         for z, zo in zip(zones, zone_out):
             sel = lab == z
             bg[sel] = imgs[zo["matches"]][sel]
-        res["_foreground"] = cv2.warpPerspective(foreground_mask(cur, bg, cur_use), H_back,
-                                                 (scene_bgr.shape[1], scene_bgr.shape[0]),
-                                                 flags=cv2.INTER_NEAREST)
+        raw = []
+        size = (scene_bgr.shape[1], scene_bgr.shape[0])
+        res["_foreground"] = cv2.warpPerspective(foreground_mask(cur, bg, cur_use, raw), H_back,
+                                                 size, flags=cv2.INTER_NEAREST)
+        res["_raw_diff"] = cv2.warpPerspective(raw[0], H_back, size, flags=cv2.INTER_NEAREST)
         return res
 
     # ---- change detection + identification (see blobs.py)
@@ -683,12 +690,15 @@ class Detector:
         return None if rs is None else rs["_foreground"]
 
     def _change_stage(self, scene, fg, accepted: list, f: float) -> list[dict]:
-        from blobs import LARGE_BLOB_FRAC, change_blobs, explain_blob
+        from blobs import LARGE_BLOB_FRAC, MIN_BLOB_FRAC as MIN_BLOB_FRAC_SMALL_LIMIT
+        from blobs import change_blobs, explain_blob
         H, W = scene.shape[:2]
         covered = np.zeros((H, W), np.uint8)
         for c in accepted:
             cv2.fillPoly(covered, [np.int32(np.round(c.polygon))], 255)
-        refs = [r for r in self.refs]
+        def is_small(r):
+            return r.camera and (r.mask > 0).sum() < SMALL_REF_AREA
+        refs = [r for r in self.refs if not is_small(r)]   # tiny refs match anything in a big blob
         cache = getattr(self, "_orient_cache", None)
         if cache is None:
             cache = self._orient_cache = {}
@@ -723,11 +733,34 @@ class Detector:
             else:
                 rec["kind"] = "identified"
             changes.append(rec)
+
+        # small changes (below the blob size, e.g. a padlock far from the camera):
+        # only checked against small camera references, never reported as unknown
+        small_refs = [r for r in self.refs if is_small(r)]
+        if small_refs:
+            big = {c["change"] for c in changes}
+            for b in change_blobs(fg, SMALL_BLOB_FRAC):
+                if b.area >= MIN_BLOB_FRAC_SMALL_LIMIT * H * W:
+                    continue          # already handled above
+                fit = [r for r in small_refs                 # similar size only
+                       if 0.4 <= b.area / ((r.mask > 0).sum() * f * f) <= 2.5]
+                if not fit:
+                    continue
+                placements, _ = explain_blob(b, scene, fit, cache)
+                for p in placements:
+                    accepted.append(Candidate(p.ref, "change+camera_ref", p.polygon, p.score,
+                                              color=p.color, confidence=float(p.score * 0.7)))
+                if placements:
+                    changes.append({"change": len(big) + 1 + len([c for c in changes if c.get("small")]),
+                                    "bbox_xyxy": self._scale_bbox(b.bbox, f),
+                                    "area_px": int(b.area / f / f), "small": True,
+                                    "identified": [p.ref.display for p in placements],
+                                    "kind": "identified"})
         return changes
 
     # ---- main entry
     def detect(self, scene_bgr: np.ndarray, debug: bool = False,
-               template_pass: bool = False) -> dict:
+               template_pass: bool = False, debug_images: bool = False) -> dict:
         H0, W0 = scene_bgr.shape[:2]
         f = min(1.0, MAX_SCENE_SIDE / max(H0, W0))
         scene = cv2.resize(scene_bgr, None, fx=f, fy=f, interpolation=cv2.INTER_AREA) if f < 1 else scene_bgr
@@ -740,6 +773,7 @@ class Detector:
         fg = None
         if room_state is not None:
             fg = room_state.pop("_foreground")
+            raw_diff = room_state.pop("_raw_diff")
             if f < 1:
                 fg = cv2.resize(fg, (scene.shape[1], scene.shape[0]), interpolation=cv2.INTER_NEAREST)
 
@@ -884,6 +918,12 @@ class Detector:
         }
         if fg is not None:
             result["changes"] = changes
+            if debug_images:   # full-resolution masks for the diagnostic images
+                full = (W0, H0)
+                result["_debug"] = {
+                    "raw": raw_diff,
+                    "filtered": cv2.resize(fg, full, interpolation=cv2.INTER_NEAREST) if f < 1 else fg,
+                }
         if room_state is not None:
             result["room_state"] = room_state
             if room_state["ambiguous"]:
@@ -923,13 +963,49 @@ def draw(scene_bgr: np.ndarray, result: dict) -> np.ndarray:
         if ch["kind"] == "unidentified":
             x0, y0, x1, y1 = ch["bbox_xyxy"]
             cv2.rectangle(out, (x0, y0), (x1, y1), (0, 0, 255), t)
-            label_at(f'unknown? (change {ch["change"]})', x0, y1 + 18 * t // 2, (0, 0, 255))
+            ly = y1 + 18 * t // 2 if y1 + 30 < out.shape[0] else y0 - 8
+            label_at(f'unknown? (change {ch["change"]})', x0, ly, (0, 0, 255))
     for d in result["detections"]:
         col = palette[items.index(d["item"]) % len(palette)]
         cv2.polylines(out, [np.int32(np.round(d["polygon"]))], True, col, t)
         x0, y0 = d["bbox_xyxy"][:2]
         st = f' [{d["state"]}]' if d.get("state") else ""
         label_at(f'{d["item"]} #{d["instance"]}{st} ({d["confidence"]:.2f})', x0, y0 - 6, col)
+    return out
+
+
+def draw_raw_diff(scene_bgr: np.ndarray, raw: np.ndarray) -> np.ndarray:
+    """Image 1: every changed pixel before filtering (shadows, overlays, noise)."""
+    out = (scene_bgr * 0.45).astype(np.uint8)
+    out[raw > 0] = (0, 0, 255)
+    cv2.putText(out, f"raw differences: {int((raw > 0).sum())} px (before filtering)", (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2, cv2.LINE_AA)
+    return out
+
+
+def draw_filtered(scene_bgr: np.ndarray, filtered: np.ndarray, result: dict) -> np.ndarray:
+    """Image 2: changes left after removing shadows, ignored regions and specks,
+    grouped into numbered blobs (labelled with what the change stage made of them)."""
+    out = (scene_bgr * 0.45).astype(np.uint8)
+    out[filtered > 0] = (0, 200, 255)
+    colors = {"identified": (0, 255, 0), "unidentified": (0, 0, 255),
+              "partly_identified": (0, 165, 255), "large_change": (255, 0, 255),
+              "explained_by_features": (255, 255, 0)}
+    seen = set()
+    for ch in result.get("changes", []):
+        x0, y0, x1, y1 = ch["bbox_xyxy"]
+        col = colors.get(ch["kind"], (255, 255, 255))
+        cv2.rectangle(out, (x0, y0), (x1, y1), col, 2)
+        if ch["change"] in seen:
+            continue
+        seen.add(ch["change"])
+        what = ", ".join(ch.get("identified", [])) or ch["kind"]
+        txt = f'{ch["change"]}: {what}'
+        cv2.putText(out, txt, (x0, max(18, y0 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(out, txt, (x0, max(18, y0 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.6, col, 2, cv2.LINE_AA)
+    n = len(seen)
+    cv2.putText(out, f"filtered differences: {n} blobs", (20, 40),
+                cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2, cv2.LINE_AA)
     return out
 
 
@@ -969,6 +1045,8 @@ def main(argv=None):
                     metavar="LABEL=PATH", help="whole-room state image (repeatable)")
     ap.add_argument("--out", default="out", help="output directory")
     ap.add_argument("--debug", action="store_true", help="include internal variant/reference info")
+    ap.add_argument("--debug-images", action="store_true",
+                    help="also write 1_raw_differences.png and 2_filtered_differences.png")
     ap.add_argument("--template-pass", action="store_true",
                     help="EXPERIMENTAL: colour-template search for items below their expected "
                          "count, inside changed regions (needs state images; slower)")
@@ -985,10 +1063,15 @@ def main(argv=None):
         ap.error("give at least one --ref / --state or a --config")
 
     scene = grab_screen(args.monitor) if args.screen else load_image(args.image)
-    result = det.detect(scene, debug=args.debug, template_pass=args.template_pass)
+    result = det.detect(scene, debug=args.debug, template_pass=args.template_pass,
+                        debug_images=args.debug_images)
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
+    dbg = result.pop("_debug", None)
+    if dbg is not None:
+        cv2.imwrite(str(out / "1_raw_differences.png"), draw_raw_diff(scene, dbg["raw"]))
+        cv2.imwrite(str(out / "2_filtered_differences.png"), draw_filtered(scene, dbg["filtered"], result))
     cv2.imwrite(str(out / "annotated.png"), draw(scene, result))
     (out / "result.json").write_text(json.dumps(result, indent=2))
     print(json.dumps(result, indent=2))

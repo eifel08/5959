@@ -86,3 +86,21 @@ def test_blobs_sorted_left_to_right(det):
     blobs = change_blobs(det.foreground(load_image(FRAME)))
     xs = [b.bbox[0] for b in blobs]
     assert xs == sorted(xs)
+
+
+def test_second_real_frame(det):
+    """Frame 2: everything the user listed except phoneBook (hidden/unknown
+    position) is found; the extra floor object stays unidentified; the two
+    overlapping red bags count as two."""
+    res = det.detect(load_image(LAB / "frames" / "frame_11-38-35.webp"))
+    found = {k: v["found"] for k, v in res["summary"].items() if v["found"]}
+    assert found == {"bag": 1, "bomb": 1, "cocaine bag": 4, "phoneBookLock": 1,
+                     "tape": 1, "tapeBox": 1}
+    unknown = [c for c in res["changes"] if c["kind"] == "unidentified"]
+    assert len(unknown) == 1 and unknown[0]["bbox_xyxy"][1] > 900   # the floor object
+
+
+def test_new_refs_cause_no_false_hits_in_frame_one(det):
+    res = det.detect(load_image(FRAME))
+    for item in ("bag", "tape", "phoneBookLock", "phoneBook"):
+        assert res["summary"][item]["found"] == 0

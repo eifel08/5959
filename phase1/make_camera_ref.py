@@ -10,6 +10,8 @@ Step 2, save blob N as a reference for an item (updates room.json):
     ... --blob 2 --item tapeBoxClosed             # Open/Closed naming applies
     ... --blob 4 --item cocaineBag --variant blue --bbox 1380,530,1460,650
         (--bbox keeps only part of a blob, e.g. one of two touching items)
+    ... --item phoneBookLock --bbox 385,335,420,360
+        (no --blob: small items below the blob size; changed pixels inside the box)
 
 The reference is an RGBA crop: colours from the frame, alpha = changed pixels.
 Free, local, no external services.
@@ -49,6 +51,15 @@ def main(argv=None):
         sys.exit("room.json needs state images (empty room) for change detection")
     blobs = change_blobs(fg)
 
+    if args.blob is None and args.bbox and args.item:
+        # small items below the blob size: changed pixels inside the box
+        bx0, by0, bx1, by1 = map(int, args.bbox.split(","))
+        mask = np.zeros(fg.shape, np.uint8)
+        mask[by0:by1, bx0:bx1] = fg[by0:by1, bx0:bx1]
+        if not mask.any():
+            mask[by0:by1, bx0:bx1] = 255
+        return save(args, frame, fg, mask, room, cfg_path)
+
     if args.blob is None:
         prev = frame.copy()
         for i, b in enumerate(blobs, 1):
@@ -75,6 +86,10 @@ def main(argv=None):
         keep = np.zeros_like(mask)
         keep[by0:by1, bx0:bx1] = 255
         mask &= keep
+    return save(args, frame, fg, mask, room, cfg_path)
+
+
+def save(args, frame, fg, mask, room, cfg_path):
     ys, xs = np.nonzero(mask)
     if len(xs) == 0:
         sys.exit("nothing left inside --bbox")
