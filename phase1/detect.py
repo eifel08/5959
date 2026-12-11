@@ -77,6 +77,9 @@ EDGE_MARGIN = 6            # px (state resolution) ignored next to image borders
 ALIGN_TOL = 1              # px (at state resolution) of misalignment tolerated
 LIGHT_WINDOW = 61          # px window for local lighting compensation (state resolution)
 BACKGROUND_PAD = 15        # px (frame) added around item boxes of background frames
+WEAK_THRESH = 8            # weak change, only in dark areas (dark item on dark table)
+WEAK_DARK = 80             # 'dark': mean brightness (after exposure normalisation, 128 = median)
+WEAK_ACCEPT = 0.80         # a weak change needs a camera reference fitting at least this well
 OBJECT_FRAC = 0.4          # share of lighting-proof pixels that makes a changed region an object
 NORM_THRESH = 30           # change needed after lighting compensation (128 = local mean)
 SHADOW_MIN_RATIO = 0.55    # darker than this is a dark object, not a shadow
@@ -339,6 +342,19 @@ def foreground_mask(cur: np.ndarray, bg: np.ndarray, use: np.ndarray,
     fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
     return fg
+
+
+def weak_mask(cur: np.ndarray, bg: np.ndarray, use: np.ndarray) -> np.ndarray:
+    """uint8 mask of small changes in dark areas, where camera noise is low: a
+    dark item on a dark table changes the image only a little. Used only to
+    look for known items (camera references), never reported as unknown."""
+    d = _envelope_diff(cur, bg, ALIGN_TOL)
+    ratio = (cur.sum(axis=2) + 1) / (bg.sum(axis=2) + 1)
+    dark = np.maximum(cur.mean(axis=2), bg.mean(axis=2)) < WEAK_DARK
+    shadow = (ratio > SHADOW_MIN_RATIO) & (ratio < 0.92)
+    w = ((d > WEAK_THRESH) & dark & use).astype(np.uint8) * 255
+    w = cv2.morphologyEx(w, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    return cv2.morphologyEx(w, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
 
 
 def rect_mask(shape, regions) -> np.ndarray:
@@ -758,15 +774,18 @@ class Detector:
         raw = []
         size = (scene_bgr.shape[1], scene_bgr.shape[0])
         fg = foreground_mask(cur, bg, cur_use, raw)
+        weak = weak_mask(cur, bg, cur_use)
         for b_img, b_valid in backs:   # learned empty areas: must differ from those too
             both = np.minimum(b_valid, cur_valid)      # same area -> same exposure scaling
             bimg, buse = prep(b_img, both)
             cur_b, _ = prep(cur_raw, both)
-            fg_b = foreground_mask(cur_b, bimg, buse)
-            fg[(fg_b == 0) & buse] = 0
+            fg[(foreground_mask(cur_b, bimg, buse) == 0) & buse] = 0
+            weak[(weak_mask(cur_b, bimg, buse) == 0) & buse] = 0
         if backs:
             fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+            weak = cv2.morphologyEx(weak, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
         res["_foreground"] = cv2.warpPerspective(fg, H_back, size, flags=cv2.INTER_NEAREST)
+        res["_weak"] = cv2.warpPerspective(weak, H_back, size, flags=cv2.INTER_NEAREST)
         res["_raw_diff"] = cv2.warpPerspective(raw[0], H_back, size, flags=cv2.INTER_NEAREST)
         return res
 
@@ -776,7 +795,7 @@ class Detector:
         rs = self.compare_states(scene_bgr)
         return None if rs is None else rs["_foreground"]
 
-    def _change_stage(self, scene, fg, accepted: list, f: float) -> list[dict]:
+    def _change_stage(self, scene, fg, accepted: list, f: float, weak=None) -> list[dict]:
         from blobs import LARGE_BLOB_FRAC, MIN_BLOB_FRAC as MIN_BLOB_FRAC_SMALL_LIMIT
         from blobs import change_blobs, explain_blob
         H, W = scene.shape[:2]
@@ -850,6 +869,32 @@ class Detector:
                                     "area_px": int(b.area / f / f), "small": True,
                                     "identified": [p.ref.display for p in placements],
                                     "kind": "identified"})
+
+        # weak changes (dark item on a dark table): known items only, strict fit
+        if weak is not None:
+            big_refs = [r for r in refs if r.camera]
+            for b in change_blobs(weak):
+                x0, y0, x1, y1 = b.bbox
+                inside = b.mask > 0
+                if (fg[y0:y1, x0:x1][inside] > 0).mean() > 0.5 or \
+                        (covered[y0:y1, x0:x1][inside] > 0).mean() > 0.5:
+                    continue                              # already handled as a normal change
+                taken = np.zeros((H, W), np.uint8)
+                for c in accepted:
+                    cv2.fillPoly(taken, [np.int32(np.round(c.polygon))], 255)
+                if (taken[y0:y1, x0:x1][inside] > 0).mean() > 0.5:
+                    continue
+                placements, _ = explain_blob(b, scene, big_refs, cache)
+                placements = [p for p in placements if p.score >= WEAK_ACCEPT]
+                for p in placements:
+                    accepted.append(Candidate(p.ref, "weak_change+camera_ref", p.polygon, p.score,
+                                              color=p.color, confidence=float(p.score * 0.8)))
+                if placements:
+                    changes.append({"change": len(changes) + 1, "weak": True,
+                                    "bbox_xyxy": self._scale_bbox(b.bbox, f),
+                                    "area_px": int(b.area / f / f),
+                                    "identified": [p.ref.display for p in placements],
+                                    "kind": "identified"})
         return changes
 
     # ---- main entry
@@ -868,8 +913,10 @@ class Detector:
         if room_state is not None:
             fg = room_state.pop("_foreground")
             raw_diff = room_state.pop("_raw_diff")
+            weak = room_state.pop("_weak")
             if f < 1:
                 fg = cv2.resize(fg, (scene.shape[1], scene.shape[0]), interpolation=cv2.INTER_NEAREST)
+                weak = cv2.resize(weak, (scene.shape[1], scene.shape[0]), interpolation=cv2.INTER_NEAREST)
 
         cands: list[Candidate] = []
         for ref in self.refs:
@@ -915,7 +962,7 @@ class Detector:
         # ---- change stage: identify what is new compared with the empty room
         changes = []
         if fg is not None:
-            changes = self._change_stage(scene, fg, accepted, f)
+            changes = self._change_stage(scene, fg, accepted, f, weak)
 
         requests: list[dict] = []
         for ch in changes:

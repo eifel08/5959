@@ -117,6 +117,7 @@ Two more options for cutting references: `--bbox x0,y0,x1,y1` keeps only part of
 
 ```bash
 python phase1/make_camera_ref.py --config rooms/don_pablo/lab --frame frame.webp --blob 3 --item bag --exclude 436,243,562,320
+python phase1/make_camera_ref.py --config rooms/don_pablo/lab --frame frame.webp --weak            # dark item on dark furniture
 ```
 
 The output's `changes` list shows every blob and whether it was identified. The more camera
@@ -212,7 +213,7 @@ python -m pytest -q phase1/tests
   the references from frame 1: bomb, yellow bag and blue bag were found, and the 2 overlapping red
   bags were found as 2 (via the red camera crop). Bag, tape and the moved tapeBox were missed or
   wrong: the bag was mistaken for 3 red cocaine bags, and the tapeBox for a blue bag. After cutting
-  camera references from this frame, all items except phoneBook are found, and the unknown floor
+  camera references from this frame, all items except phoneBook are found (found later, see below), and the unknown floor
   object is reported as unidentified. Frame 1 is still correct, with no false bag, tape or lock
   (a held-out check for the new references).
 - **Third real frame** (`frame_13-28-42`, door open, different lighting: a coloured lamp lights
@@ -228,6 +229,12 @@ python -m pytest -q phase1/tests
   numbers with the new code but without this frame's training are still poor (8 "cocaine bags",
   mostly wrong), so **new lighting conditions need at least one trained frame.** Frames 1 and 2
   are still correct.
+- **Dark items on dark furniture** (the phoneBook on the left table in frame 2) change the image
+  only slightly (difference ~7–14, against ~1–3 noise there), below the normal threshold. A
+  separate *weak-change* pass looks for these in dark areas only. It is checked only against
+  camera references with a strict fit (≥ 0.80) and is never reported as unknown, so it adds no
+  false alarms. In frame 2 it now finds the phoneBook (cut with `make_camera_ref.py --weak`),
+  so all 11 listed items are found there.
 - **Deep shadows** (under the bag) are much darker than normal shadows and stay part of the
   object's blob. Smoothness-based removal was tried, but it also hollowed out flat dark objects, so it was dropped.
 - **Tiny items** (the phoneBookLock is ~23×16 px in this view) are only matched against blobs of

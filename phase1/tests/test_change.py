@@ -89,13 +89,16 @@ def test_blobs_sorted_left_to_right(det):
 
 
 def test_second_real_frame(det):
-    """Frame 2: everything the user listed except phoneBook (hidden/unknown
-    position) is found; the extra floor object stays unidentified; the two
-    overlapping red bags count as two."""
+    """Frame 2: everything the user listed is found (the phoneBook, dark on
+    the dark table, through the weak-change pass); the extra floor object
+    stays unidentified; the two overlapping red bags count as two."""
     res = det.detect(load_image(LAB / "frames" / "frame_11-38-35.webp"))
     found = {k: v["found"] for k, v in res["summary"].items() if v["found"]}
-    assert found == {"bag": 1, "bomb": 1, "cocaine bag": 4, "phoneBookLock": 1,
-                     "tape": 1, "tapeBox": 1}
+    assert found == {"bag": 1, "bomb": 1, "cocaine bag": 4, "phoneBook": 1,
+                     "phoneBookLock": 1, "tape": 1, "tapeBox": 1}
+    book = next(d for d in res["detections"] if d["item"] == "phoneBook")
+    x0, y0, x1, y1 = book["bbox_xyxy"]
+    assert 200 < x0 < 260 and 520 < y0 < 580                   # on the left table
     unknown = [c for c in res["changes"] if c["kind"] == "unidentified"]
     assert len(unknown) == 1 and unknown[0]["bbox_xyxy"][1] > 900   # the floor object
 
@@ -104,6 +107,7 @@ def test_new_refs_cause_no_false_hits_in_frame_one(det):
     res = det.detect(load_image(FRAME))
     for item in ("bag", "tape", "phoneBookLock", "phoneBook"):
         assert res["summary"][item]["found"] == 0
+    assert not any(d.get("method", "").startswith("weak") for d in res["detections"])
 
 
 FRAME3 = LAB / "frames" / "frame_13-28-42.webp"
@@ -128,11 +132,14 @@ def test_third_real_frame(det):
     res = det.detect(load_image(FRAME3))
     found = {k: v["found"] for k, v in res["summary"].items()}
     assert found["bag"] == 1 and found["bomb"] == 1 and found["phoneBook"] == 1
+    assert found["phoneBookLock"] == 1                    # small, on the right bench (confirmed)
     assert 4 <= found["cocaine bag"] <= 6
     assert found["tape"] == 0 and found["tapeBox"] == 0
     for d in res["detections"]:
         if d["item"] != "phoneBookLock":
             assert d["bbox_xyxy"][0] < 1200                  # no hits in the lit area
+        else:
+            assert 1600 < d["bbox_xyxy"][0] < 1700
     unknown = [c for c in res["changes"] if c["kind"] == "unidentified"]
     assert len(unknown) == 1
     x0, y0, x1, y1 = unknown[0]["bbox_xyxy"]

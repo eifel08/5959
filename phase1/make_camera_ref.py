@@ -12,6 +12,7 @@ Step 2, save blob N as a reference for an item (updates room.json):
         (--bbox keeps only part of a blob, e.g. one of two touching items)
     ... --blob 3 --item bag --exclude 438,245,560,318
         (--exclude leaves a part out, e.g. a cocaine bag lying on top; repeatable)
+    ... --weak ...   (list / cut weak changes in dark areas: a dark item on a dark table)
 
 Step 3 (optional), teach the room this frame's lighting: everything outside the
 boxes is empty room, so lamp light / reflections seen there stop being "changes":
@@ -46,6 +47,8 @@ def main(argv=None):
     ap.add_argument("--bbox", help="x0,y0,x1,y1: keep only this part of the blob")
     ap.add_argument("--exclude", action="append", default=[],
                     help="x0,y0,x1,y1: leave this part out (e.g. another item lying on top); repeatable")
+    ap.add_argument("--weak", action="store_true",
+                    help="use weak changes in dark areas (a dark item on a dark table)")
     ap.add_argument("--add-background", action="store_true",
                     help="remember this frame as empty room outside the --exclude boxes "
                          "(boxes around every item / unknown object in it)")
@@ -59,7 +62,8 @@ def main(argv=None):
         return add_background(args, room, cfg_path)
     det = Detector.from_config(str(cfg_path))
     frame = load_image(args.frame)
-    fg = det.foreground(frame)
+    rs = det.compare_states(frame)
+    fg = None if rs is None else rs["_weak" if args.weak else "_foreground"]
     if fg is None:
         sys.exit("room.json needs state images (empty room) for change detection")
     blobs = change_blobs(fg)
