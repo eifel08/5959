@@ -1,35 +1,49 @@
 """Phase 1 PoC: detect and locate escape-room items in a single image.
 
+Runs fully locally with free, open-source libraries (OpenCV + NumPy). No paid
+APIs, cloud services, accounts or usage quotas.
+
 Approach (no training, works from a handful of isolated reference images):
 
-1. Each reference image (ideally background-removed PNG with alpha) is turned
-   into SIFT keypoints/descriptors, restricted to the object's mask.
+1. Each reference image (background-removed: transparent PNG or a plain
+   white/uniform background) is cropped to the object and turned into SIFT
+   keypoints restricted to the object's mask.
 2. Scene keypoints are matched *scene -> reference* with Lowe's ratio test.
-   Matching in this direction matters: with identical items in the room, a
-   reference keypoint has several equally good scene matches, so a
-   reference -> scene ratio test would throw the true matches away.
-3. Instances are pulled out one at a time with RANSAC homography; the inlier
-   scene keypoints of each found instance are consumed so the next RANSAC
-   round can only find a *different* physical copy. That is what separates
-   identical items that sit side by side or partially overlap.
-4. Candidates from all references are merged greedily (best first). A
-   candidate is rejected as a duplicate of an accepted one if it shares
-   scene keypoints with it, has nearly the same projected corners, or (for a
-   different view of the same item) mostly the same box. Keypoint sharing
-   between *different* items is reported as an ambiguity.
-5. If an expected count is given, only the best N are kept; shortfalls,
-   surpluses, weak matches and ambiguities become requests for extra angles
-   or clarification.
-6. Low-texture references (few keypoints) fall back to masked multi-scale
-   template matching, flagged as low confidence.
-7. Optional whole-room state images (e.g. "boxes_closed", "boxes_open") are
-   aligned to the current image and ranked by pixel difference.
+   With identical items in the room a reference keypoint has several equally
+   good scene matches, so the opposite direction would discard true matches.
+3. Instances are extracted one at a time with RANSAC homography; each found
+   instance consumes its scene keypoints, so the next round can only find a
+   *different* physical copy. This separates identical items that touch or
+   partially overlap.
+4. Candidates from all references are merged best-first. Shared keypoints,
+   near-identical corners, or a mostly-shared box (other view / other state
+   of the same object) mean "same physical object". Keypoint sharing between
+   *different* items is reported as an ambiguity.
+5. Colour similarity (hue histogram) re-ranks candidates, which helps tell
+   colour variants apart (e.g. blue / yellow / red tape on otherwise similar
+   bags).
+6. Expected counts cap the result (per variant and per item); shortfalls,
+   surpluses, weak matches and ambiguities become requests.
+7. Low-texture references fall back to masked multi-scale template matching.
+8. Whole-room state images are aligned to the current image. The regions in
+   which the state images differ from each other become "zones", and each
+   zone is classified separately (e.g. a door open while a chest is closed).
+
+Config conventions:
+- Items with "variants" (e.g. colour versions) are matched per variant but
+  reported under one display name and one total count; variant names are
+  never shown unless --debug is used.
+- A name ending in "Open" / "Closed" is a state of the base object (the name
+  without the suffix): "tapeBoxOpen" and "tapeBoxClosed" are one object,
+  "tapeBox", reported with state "open" / "closed". This applies to items
+  and to room-level state images ("labOpen" / "labClosed" -> "lab").
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -45,23 +59,44 @@ RANSAC_THRESH = 6.0        # px, in scene coordinates
 MIN_INLIERS = 12           # minimum inliers for a feature-based instance
 STRONG_INLIERS = 30        # below this an instance is flagged as weak
 LOW_TEXTURE_KP = 40        # refs with fewer keypoints use template fallback
-MAX_INSTANCES_PER_REF = 20
+MAX_INSTANCES_PER_REF = 25
 TEMPLATE_THRESH = 0.80
+TEMPLATE_SCENE_SIDE = 960  # template pass works at this resolution
+TEMPLATE_ANGLES = (-25, 0, 25, 90)   # in-plane rotations tried
+TEMPLATE_MIN_COLOR = 0.35  # colour similarity needed for coloured references
+TEMPLATE_MIN_SIDE = 18     # px at template resolution; smaller is unreliable
+FG_THRESH = 25             # grey-level change vs room-state image = "something new"
 KP_OVERLAP_DUP = 0.25      # fraction of shared scene keypoints => same object
-SAME_ITEM_IOU_DUP = 0.70   # different views of the same item, box IoU
+SAME_ITEM_IOU_DUP = 0.70   # other view of the same item, box IoU
+OTHER_STATE_IOU_DUP = 0.30 # open vs closed view of the same object, box IoU
 CORNER_DUP = 0.15          # mean corner distance / ref diagonal => same object
+REF_MIN_SIDE = 300         # upscale small reference crops to at least this
+
+STATE_SUFFIX = re.compile(r"^(?P<base>.+?)(?P<state>Open|Closed)$")
+
+
+def split_state(name: str) -> tuple[str, str | None]:
+    """'tapeBoxOpen' -> ('tapeBox', 'open'); 'book' -> ('book', None)."""
+    m = STATE_SUFFIX.match(name)
+    if not m:
+        return name, None
+    return m.group("base"), m.group("state").lower()
 
 
 # ---------------------------------------------------------------- data types
 
 @dataclass
 class Reference:
-    item: str
+    item: str             # counting / dedup key (base object or variant group)
+    display: str          # user-facing name
+    variant: str | None   # internal only (e.g. colour)
+    state: str | None     # "open" / "closed" / None
     path: str
     image: np.ndarray
     mask: np.ndarray
     kps: list
     desc: np.ndarray | None
+    hist: np.ndarray | None
 
     @property
     def corners(self) -> np.ndarray:
@@ -69,15 +104,24 @@ class Reference:
         return np.float32([[0, 0], [w, 0], [w, h], [0, h]]).reshape(-1, 1, 2)
 
 
-@dataclass
+@dataclass(eq=False)
 class Candidate:
-    item: str
-    ref_path: str
+    ref: Reference
     method: str                     # "features" | "template"
     polygon: np.ndarray             # 4x2, scene coords (working scale)
-    score: float                    # inliers (features) or ncc*100 (template)
+    support: float                  # inliers (features) or NCC (template)
     inlier_ids: set = field(default_factory=set)
+    color: float = 0.5              # colour similarity 0..1
     confidence: float = 0.0
+
+    @property
+    def item(self) -> str:
+        return self.ref.item
+
+    @property
+    def rank(self) -> float:
+        base = self.support if self.method == "features" else self.support * 10
+        return base * (0.5 + 0.5 * self.color)
 
     @property
     def bbox(self) -> tuple[int, int, int, int]:
@@ -88,34 +132,68 @@ class Candidate:
 
 # ---------------------------------------------------------------- utilities
 
-def _sift():
-    return cv2.SIFT_create()
-
-
 def load_image(path: str, unchanged: bool = False) -> np.ndarray:
     img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED if unchanged else cv2.IMREAD_COLOR)
     if img is None:
         raise FileNotFoundError(f"cannot read image: {path}")
+    if unchanged and img.ndim == 2:
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     return img
 
 
 def object_mask(img: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Return (BGR image, uint8 mask). Uses alpha if present, otherwise
-    treats pixels close to the border colour as background."""
-    if img.ndim == 2:
-        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    """Return (BGR image, uint8 mask) cropped to the object.
+
+    Uses alpha if present. Otherwise background = pixels close to the border
+    colour *and connected to the border*, so white parts inside the object
+    (e.g. white powder in a bag) are kept."""
     if img.shape[2] == 4:
         mask = (img[:, :, 3] > 10).astype(np.uint8) * 255
         bgr = img[:, :, :3].copy()
-        bgr[mask == 0] = 0
-        return bgr, mask
-    border = np.concatenate([img[0], img[-1], img[:, 0], img[:, -1]]).astype(np.float32)
-    bg = np.median(border, axis=0)
-    dist = np.linalg.norm(img.astype(np.float32) - bg, axis=2)
-    mask = (dist > 25).astype(np.uint8) * 255
-    if mask.mean() < 1:  # nothing found: use whole image
+    else:
+        bgr = img
+        border = np.concatenate([img[0], img[-1], img[:, 0], img[:, -1]]).astype(np.float32)
+        bg_col = np.median(border, axis=0)
+        near = (np.linalg.norm(img.astype(np.float32) - bg_col, axis=2) < 30).astype(np.uint8)
+        _, lab = cv2.connectedComponents(near)
+        edge = np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))
+        edge = edge[[near[lab == e].any() for e in edge]] if len(edge) else edge
+        bg = np.isin(lab, edge) & (near > 0)
+        mask = (~bg).astype(np.uint8) * 255
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    if mask.max() == 0:
         mask[:] = 255
-    return img, mask
+    # keep the largest blobs (drops specks), fill holes
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(mask)
+    if n > 2:
+        big = stats[1:, cv2.CC_STAT_AREA].max()
+        keep = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= 0.05 * big]
+        mask = np.isin(lab, keep).astype(np.uint8) * 255
+    cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(mask, cnts, -1, 255, -1)
+    x, y, w, h = cv2.boundingRect(mask)
+    pad = 4
+    x0, y0 = max(0, x - pad), max(0, y - pad)
+    x1, y1 = min(mask.shape[1], x + w + pad), min(mask.shape[0], y + h + pad)
+    bgr, mask = bgr[y0:y1, x0:x1].copy(), mask[y0:y1, x0:x1].copy()
+    bgr[mask == 0] = 0
+    return bgr, mask
+
+
+def hue_hist(bgr: np.ndarray, mask: np.ndarray) -> np.ndarray | None:
+    """Hue/saturation histogram of the coloured (saturated) pixels."""
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+    m = ((mask > 0) & (hsv[:, :, 1] > 60) & (hsv[:, :, 2] > 40)).astype(np.uint8) * 255
+    if m.sum() / 255 < 0.03 * max(1, (mask > 0).sum()):
+        return None  # mostly grey/white/black: colour is not informative
+    h = cv2.calcHist([hsv], [0, 1], m, [18, 4], [0, 180, 60, 256])
+    return cv2.normalize(h, None).flatten()
+
+
+def color_similarity(a: np.ndarray | None, b: np.ndarray | None) -> float:
+    if a is None or b is None:
+        return 0.5
+    return float(np.clip(cv2.compareHist(a, b, cv2.HISTCMP_CORREL), 0, 1))
 
 
 def iou(a, b) -> float:
@@ -141,12 +219,10 @@ def plausible_quad(quad: np.ndarray, ref: Reference, scene_shape) -> bool:
     if sides.min() < 8:
         return False
     rh, rw = ref.image.shape[:2]
-    # aspect ratio should not change wildly (allow perspective)
     asp_ref = rw / rh
     asp = (sides[0] + sides[2]) / (sides[1] + sides[3])
     if not (asp_ref / 4 < asp < asp_ref * 4):
         return False
-    # opposite sides should be roughly similar (limits extreme perspective)
     if max(sides[0], sides[2]) > 4 * min(sides[0], sides[2]):
         return False
     if max(sides[1], sides[3]) > 4 * min(sides[1], sides[3]):
@@ -154,30 +230,75 @@ def plausible_quad(quad: np.ndarray, ref: Reference, scene_shape) -> bool:
     return True
 
 
+def rotate_rgba(img, mask, angle):
+    """Rotate image+mask by angle (deg) on an expanded canvas."""
+    if angle % 360 == 0:
+        return img, mask
+    h, w = img.shape[:2]
+    M = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
+    c, s_ = abs(M[0, 0]), abs(M[0, 1])
+    nw, nh = int(h * s_ + w * c), int(h * c + w * s_)
+    M[0, 2] += nw / 2 - w / 2
+    M[1, 2] += nh / 2 - h / 2
+    return (cv2.warpAffine(img, M, (nw, nh)),
+            cv2.warpAffine(mask, M, (nw, nh), flags=cv2.INTER_NEAREST))
+
+
+def rotated_quad(shape, angle, scale, center):
+    h, w = shape[:2]
+    pts = np.float32([[0, 0], [w, 0], [w, h], [0, h]]) - [w / 2, h / 2]
+    a = np.deg2rad(-angle)
+    R = np.float32([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+    return (pts @ R.T) * scale + np.float32(center)
+
+
+def rect_mask(shape, regions) -> np.ndarray:
+    """uint8 mask (255 = use) with fractional [x0,y0,x1,y1] regions blanked."""
+    h, w = shape[:2]
+    m = np.full((h, w), 255, np.uint8)
+    for x0, y0, x1, y1 in regions or []:
+        m[int(y0 * h):int(np.ceil(y1 * h)), int(x0 * w):int(np.ceil(x1 * w))] = 0
+    return m
+
+
 # ---------------------------------------------------------------- detector
 
 class Detector:
     def __init__(self):
-        self.sift = _sift()
+        self.sift = cv2.SIFT_create()
         self.refs: list[Reference] = []
-        self.expected: dict[str, int] = {}
-        self.states: dict[str, str] = {}
+        self.expected: dict[str, int] = {}                  # item -> count
+        self.variant_expected: dict[tuple[str, str], int] = {}
+        self.display: dict[str, str] = {}                   # item -> display name
+        self.states: dict[str, str] = {}                    # label -> path
+        self.ignore_regions: list = []
+        self.escape_room: str | None = None
+        self.room: str | None = None
 
     # ---- setup
-    def add_reference(self, item: str, path: str):
+    def add_reference(self, name: str, path: str, *, variant: str | None = None,
+                      display: str | None = None, item: str | None = None):
+        """name follows the Open/Closed convention unless item is given."""
+        base, state = split_state(name)
+        item = item or base
+        display = display or self.display.get(item) or item
+        self.display.setdefault(item, display)
         raw = load_image(path, unchanged=True)
         bgr, mask = object_mask(raw)
-        # small references give few keypoints: upscale them
-        if max(bgr.shape[:2]) < 300:
-            f = 300 / max(bgr.shape[:2])
+        if min(bgr.shape[:2]) < REF_MIN_SIDE:
+            f = REF_MIN_SIDE / min(bgr.shape[:2])
             bgr = cv2.resize(bgr, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
             mask = cv2.resize(mask, None, fx=f, fy=f, interpolation=cv2.INTER_NEAREST)
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
         kps, desc = self.sift.detectAndCompute(gray, cv2.erode(mask, np.ones((3, 3), np.uint8)))
-        self.refs.append(Reference(item, str(path), bgr, mask, list(kps), desc))
+        self.refs.append(Reference(item, self.display[item], variant, state, str(path),
+                                   bgr, mask, list(kps), desc, hue_hist(bgr, mask)))
 
-    def set_expected(self, item: str, count: int):
-        self.expected[item] = count
+    def set_expected(self, item: str, count: int, variant: str | None = None):
+        if variant is None:
+            self.expected[split_state(item)[0]] = count
+        else:
+            self.variant_expected[(item, variant)] = count
 
     def add_state(self, label: str, path: str):
         self.states[label] = str(path)
@@ -185,17 +306,35 @@ class Detector:
     @classmethod
     def from_config(cls, cfg_path: str) -> "Detector":
         cfg_path = Path(cfg_path)
+        if cfg_path.is_dir():
+            cfg_path = cfg_path / "room.json"
         cfg = json.loads(cfg_path.read_text())
-        base = cfg_path.parent
+        base_dir = cfg_path.parent
         det = cls()
+        det.escape_room = cfg.get("escape_room")
+        det.room = cfg.get("room")
+        det.ignore_regions = cfg.get("ignore_regions", [])
+
+        def refs_of(e):
+            r = e.get("refs", [])
+            return r if isinstance(r, list) else [r]
+
         for it in cfg.get("items", []):
-            refs = it["refs"] if isinstance(it["refs"], list) else [it["refs"]]
-            for r in refs:
-                det.add_reference(it["name"], str(base / r))
+            name = it["name"]
+            item = split_state(name)[0]
+            if it.get("display_name"):
+                det.display[item] = it["display_name"]
+            for r in refs_of(it):
+                det.add_reference(name, str(base_dir / r))
+            for v in it.get("variants", []):
+                for r in refs_of(v):
+                    det.add_reference(name, str(base_dir / r), variant=v["name"])
+                if v.get("count") is not None:
+                    det.set_expected(item, int(v["count"]), variant=v["name"])
             if it.get("count") is not None:
-                det.set_expected(it["name"], int(it["count"]))
+                det.set_expected(item, max(int(it["count"]), det.expected.get(item, 0)))
         for label, p in cfg.get("states", {}).items():
-            det.add_state(label, str(base / p))
+            det.add_state(label, str(base_dir / p))
         return det
 
     # ---- reference sanity checks (before looking at the room)
@@ -205,19 +344,19 @@ class Detector:
             if len(r.kps) < LOW_TEXTURE_KP:
                 reqs.append({
                     "type": "extra_angles",
-                    "item": r.item,
-                    "reason": f"reference {Path(r.path).name} has little texture "
-                              f"({len(r.kps)} keypoints); using template fallback "
-                              f"(not rotation-invariant). More angles / closer, "
-                              f"sharper photos would help.",
+                    "item": r.display,
+                    "reason": f"a reference photo of '{r.display}' has little texture "
+                              f"({len(r.kps)} keypoints); using the weaker template fallback "
+                              f"(not rotation-invariant). More angles / closer, sharper "
+                              f"photos would help.",
                 })
-        # different items whose references look alike
         bf = cv2.BFMatcher(cv2.NORM_L2)
-        seen = set()
+        flagged = set()
         for a in self.refs:
             for b in self.refs:
-                if a.item >= b.item or (a.item, b.item) in seen:
-                    continue
+                pair = tuple(sorted((a.item, b.item)))
+                if a.item >= b.item or pair in flagged:
+                    continue  # same item (variants / states) never needs telling apart
                 if a.desc is None or b.desc is None or len(a.kps) < 8 or len(b.kps) < 8:
                     continue
                 m = [p[0] for p in bf.knnMatch(a.desc, b.desc, k=2)
@@ -226,22 +365,22 @@ class Detector:
                     continue
                 src = np.float32([a.kps[x.queryIdx].pt for x in m])
                 dst = np.float32([b.kps[x.trainIdx].pt for x in m])
-                H, inl = cv2.findHomography(src, dst, cv2.RANSAC, 5.0)
+                _, inl = cv2.findHomography(src, dst, cv2.RANSAC, 5.0)
                 n = int(inl.sum()) if inl is not None else 0
                 if n >= MIN_INLIERS:
-                    seen.add((a.item, b.item))
+                    flagged.add(pair)
                     reqs.append({
                         "type": "extra_angles",
-                        "items": [a.item, b.item],
-                        "reason": f"references of '{a.item}' and '{b.item}' look alike "
-                                  f"({n} shared geometric matches). Please provide angles "
-                                  f"showing what distinguishes them.",
+                        "items": [a.display, b.display],
+                        "reason": f"'{a.display}' and '{b.display}' look alike ({n} shared "
+                                  f"geometric matches). Please provide angles showing what "
+                                  f"distinguishes them.",
                     })
         return reqs
 
     # ---- feature-based instances for one reference
-    def _feature_candidates(self, ref, s_kps, s_desc, s_pts, scene_shape, bf):
-        if ref.desc is None or s_desc is None or len(ref.kps) < 4:
+    def _feature_candidates(self, ref, s_kps, s_desc, s_pts, scene, bf):
+        if ref.desc is None or s_desc is None or len(ref.kps) < 4 or len(s_kps) < 2:
             return []
         pairs = bf.knnMatch(s_desc, ref.desc, k=2)   # scene -> reference
         good = [p[0] for p in pairs if len(p) == 2 and p[0].distance < RATIO * p[1].distance]
@@ -251,6 +390,7 @@ class Detector:
         ref_pts = np.float32([ref.kps[m.trainIdx].pt for m in good])
         sc_pts = s_pts[scene_ids]
         alive = np.ones(len(good), bool)
+        rh, rw = ref.image.shape[:2]
         out = []
         for _ in range(MAX_INSTANCES_PER_REF):
             idx = np.flatnonzero(alive)
@@ -265,46 +405,79 @@ class Detector:
             if len(used) < MIN_INLIERS:
                 break
             alive[used] = False
-            # one scene keypoint may only vote once; count distinct scene points
-            ids = set(scene_ids[used].tolist())
+            ids = set(scene_ids[used].tolist())   # each scene keypoint votes once
             if len(ids) < MIN_INLIERS:
                 continue
             quad = cv2.perspectiveTransform(ref.corners, H).reshape(4, 2)
-            if not plausible_quad(quad, ref, scene_shape):
+            if not plausible_quad(quad, ref, scene.shape):
                 continue
-            # inliers must cover a reasonable part of the reference (not one tiny patch)
             spread = ref_pts[used]
-            rh, rw = ref.image.shape[:2]
-            if (np.ptp(spread[:, 0]) < 0.15 * rw) and (np.ptp(spread[:, 1]) < 0.15 * rh):
-                continue
+            if np.ptp(spread[:, 0]) < 0.15 * rw and np.ptp(spread[:, 1]) < 0.15 * rh:
+                continue  # inliers from one tiny patch only
+            try:
+                patch = cv2.warpPerspective(scene, np.linalg.inv(H), (rw, rh))
+                col = color_similarity(ref.hist, hue_hist(patch, ref.mask))
+            except np.linalg.LinAlgError:
+                col = 0.5
             n = len(ids)
-            out.append(Candidate(ref.item, ref.path, "features", quad, float(n), ids,
-                                 confidence=float(1 - np.exp(-n / 25))))
+            conf = (1 - np.exp(-n / 25)) * (0.7 + 0.3 * col)
+            out.append(Candidate(ref, "features", quad, float(n), ids, col, float(conf)))
         return out
 
-    # ---- template fallback for low-texture references
-    def _template_candidates(self, ref, scene_bgr):
+    # ---- colour template matching (low-texture refs, and small objects)
+    def _template_candidates(self, ref, scene_bgr, angles=(0,), fg=None):
+        """Masked colour template matching over scales and rotations.
+
+        fg (uint8 mask, scene coords) limits the search to changed regions
+        (something placed/moved compared with the room-state images): much
+        faster and far fewer false hits on floors and walls."""
         sh, sw = scene_bgr.shape[:2]
-        f = min(1.0, 1000 / max(sh, sw))
-        scene = cv2.resize(scene_bgr, None, fx=f, fy=f) if f < 1 else scene_bgr
-        rh, rw = ref.image.shape[:2]
+        f = min(1.0, TEMPLATE_SCENE_SIDE / max(sh, sw))
+        scene = cv2.resize(scene_bgr, None, fx=f, fy=f, interpolation=cv2.INTER_AREA) if f < 1 else scene_bgr
+        H, W = scene.shape[:2]
+        if fg is not None:
+            fgs = cv2.resize(fg, (W, H), interpolation=cv2.INTER_NEAREST)
+            n, _, stats, _ = cv2.connectedComponentsWithStats(fgs)
+            pad = 12
+            crops = [(max(0, x - pad), max(0, y - pad), min(W, x + w + pad), min(H, y + h + pad))
+                     for x, y, w, h, area in stats[1:] if area >= 40]
+        else:
+            fgs, crops = None, [(0, 0, W, H)]
         out = []
-        for frac in np.geomspace(0.04, 0.5, 14):           # template width / scene width
-            s = frac * scene.shape[1] / rw
-            tw, th = int(rw * s), int(rh * s)
-            if tw < 12 or th < 12 or tw >= scene.shape[1] or th >= scene.shape[0]:
-                continue
-            t = cv2.resize(ref.image, (tw, th), interpolation=cv2.INTER_AREA)
-            m = cv2.resize(ref.mask, (tw, th), interpolation=cv2.INTER_NEAREST)
-            res = cv2.matchTemplate(scene, t, cv2.TM_CCOEFF_NORMED, mask=m)
-            res = np.nan_to_num(res, nan=0, posinf=0, neginf=0)
-            ys, xs = np.where(res >= TEMPLATE_THRESH)
-            for y, x in zip(ys, xs):
-                quad = np.float32([[x, y], [x + tw, y], [x + tw, y + th], [x, y + th]]) / f
-                out.append(Candidate(ref.item, ref.path, "template", quad,
-                                     float(res[y, x]) * 100, confidence=float(res[y, x]) * 0.6))
-        # per-template NMS (keeps partially overlapping copies, IoU < 0.4)
-        out.sort(key=lambda c: -c.score)
+        for ang in angles:
+            img, msk = rotate_rgba(ref.image, ref.mask, ang)
+            rh, rw = img.shape[:2]
+            obj_w = ref.image.shape[1]
+            for frac in np.geomspace(0.015, 0.3, 13):      # object width / scene width
+                s = frac * W / obj_w
+                tw, th = int(rw * s), int(rh * s)
+                if min(tw, th) < TEMPLATE_MIN_SIDE:
+                    continue
+                t = m = None
+                for x0, y0, x1, y1 in crops:
+                    if tw >= x1 - x0 or th >= y1 - y0:
+                        continue
+                    if t is None:
+                        t = cv2.resize(img, (tw, th), interpolation=cv2.INTER_AREA)
+                        m = cv2.resize(msk, (tw, th), interpolation=cv2.INTER_NEAREST)
+                        if (m > 0).sum() < 60:
+                            break
+                    res = cv2.matchTemplate(scene[y0:y1, x0:x1], t, cv2.TM_CCOEFF_NORMED, mask=m)
+                    res = np.nan_to_num(res, nan=0, posinf=0, neginf=0)
+                    peaks = (res >= TEMPLATE_THRESH) & (res == cv2.dilate(res, np.ones((5, 5), np.uint8)))
+                    for ry, rx in zip(*np.nonzero(peaks)):
+                        score = float(res[ry, rx])
+                        x, y = rx + x0, ry + y0
+                        if fgs is not None:  # most of the object must be "new"
+                            if (fgs[y:y + th, x:x + tw][m > 0] > 0).mean() < 0.35:
+                                continue
+                        poly = rotated_quad(ref.image.shape, ang, s, (x + tw / 2, y + th / 2))
+                        col = color_similarity(ref.hist, hue_hist(scene[y:y + th, x:x + tw], m))
+                        if ref.hist is not None and col < TEMPLATE_MIN_COLOR:
+                            continue  # wrong colours
+                        out.append(Candidate(ref, "template", poly / f, score, color=col,
+                                             confidence=float(score * 0.6 * (0.7 + 0.3 * col))))
+        out.sort(key=lambda c: -c.rank)
         kept = []
         for c in out:
             if all(iou(c.bbox, k.bbox) < 0.4 for k in kept):
@@ -313,50 +486,147 @@ class Detector:
                 break
         return kept
 
-    # ---- state comparison
-    def compare_states(self, scene_bgr, s_kps, s_desc) -> dict | None:
+    # ---- merging
+    @staticmethod
+    def _same_object(c: Candidate, a: Candidate) -> tuple[bool, bool]:
+        """Return (duplicate, ambiguity_between_different_items)."""
+        shared = len(c.inlier_ids & a.inlier_ids)
+        kp_conflict = shared > KP_OVERLAP_DUP * max(1, min(len(c.inlier_ids), len(a.inlier_ids)))
+        box_iou = iou(c.bbox, a.bbox)
+        if c.item != a.item:
+            amb = kp_conflict or (c.method == "template" and box_iou > 0.5)
+            return amb, amb
+        if kp_conflict:
+            return True, False
+        if c.ref.path == a.ref.path and c.method == a.method == "features":
+            diag = np.linalg.norm(a.polygon[0] - a.polygon[2])
+            if np.linalg.norm(c.polygon - a.polygon, axis=1).mean() < CORNER_DUP * diag:
+                return True, False
+        if c.ref.state != a.ref.state and box_iou > OTHER_STATE_IOU_DUP:
+            return True, False      # open and closed view of one object
+        if box_iou > SAME_ITEM_IOU_DUP:
+            return True, False
+        if "template" in (c.method, a.method) and box_iou > 0.4:
+            return True, False
+        return False, False
+
+    # ---- room-level state comparison (per changing zone)
+    def _align_to(self, img, base_kps, base_desc, base_shape, bf):
+        g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        kps, desc = self.sift.detectAndCompute(g, None)
+        H = None
+        if desc is not None and base_desc is not None and len(kps) > 20:
+            m = [p[0] for p in bf.knnMatch(desc, base_desc, k=2)
+                 if len(p) == 2 and p[0].distance < RATIO * p[1].distance]
+            if len(m) >= 20:
+                H, _ = cv2.findHomography(np.float32([kps[x.queryIdx].pt for x in m]),
+                                          np.float32([base_kps[x.trainIdx].pt for x in m]),
+                                          cv2.RANSAC, 4.0)
+        size = (base_shape[1], base_shape[0])
+        if H is None:  # fall back to a plain resize
+            sx, sy = size[0] / g.shape[1], size[1] / g.shape[0]
+            H = np.float64([[sx, 0, 0], [0, sy, 0], [0, 0, 1]])
+        warped = cv2.warpPerspective(g, H, size)
+        valid = cv2.warpPerspective(np.full_like(g, 255), H, size, flags=cv2.INTER_NEAREST)
+        return warped, valid, H
+
+    def compare_states(self, scene_bgr) -> dict | None:
         if not self.states:
             return None
         bf = cv2.BFMatcher(cv2.NORM_L2)
-        small = 400
-        g_scene = cv2.cvtColor(scene_bgr, cv2.COLOR_BGR2GRAY)
-        results = []
-        for label, path in self.states.items():
-            img = load_image(path)
-            f = min(1.0, MAX_SCENE_SIDE / max(img.shape[:2]))
-            img = cv2.resize(img, None, fx=f, fy=f) if f < 1 else img
-            g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            kps, desc = self.sift.detectAndCompute(g, None)
-            warped = None
-            if desc is not None and s_desc is not None:
-                m = [p[0] for p in bf.knnMatch(desc, s_desc, k=2)
-                     if len(p) == 2 and p[0].distance < RATIO * p[1].distance]
-                if len(m) >= 20:
-                    src = np.float32([kps[x.queryIdx].pt for x in m])
-                    dst = np.float32([s_kps[x.trainIdx].pt for x in m])
-                    H, _ = cv2.findHomography(src, dst, cv2.RANSAC, 5.0)
-                    if H is not None:
-                        warped = cv2.warpPerspective(g, H, g_scene.shape[::-1])
-                        valid = cv2.warpPerspective(np.full_like(g, 255), H, g_scene.shape[::-1])
-            if warped is None:
-                warped = cv2.resize(g, g_scene.shape[::-1])
-                valid = np.full_like(g_scene, 255)
-            k = small / max(g_scene.shape)
-            a = cv2.GaussianBlur(cv2.resize(g_scene, None, fx=k, fy=k), (5, 5), 0).astype(np.float32)
-            b = cv2.GaussianBlur(cv2.resize(warped, None, fx=k, fy=k), (5, 5), 0).astype(np.float32)
-            v = cv2.resize(valid, None, fx=k, fy=k) > 128
-            diff = float(np.abs(a - b)[v].mean()) if v.any() else 255.0
-            results.append({"state": label, "mean_abs_diff": round(diff, 2)})
-        results.sort(key=lambda r: r["mean_abs_diff"])
-        out = {"ranking": results, "best": results[0]["state"]}
-        if len(results) > 1:
-            d0, d1 = results[0]["mean_abs_diff"], results[1]["mean_abs_diff"]
-            out["margin"] = round(d1 - d0, 2)
-            out["ambiguous"] = (d1 - d0) < max(2.0, 0.15 * d1)
-        return out
+        labels = list(self.states)
+        base_img = load_image(self.states[labels[0]])
+        k = min(1.0, 960 / max(base_img.shape[:2]))          # work at ~960 px
+        base_img = cv2.resize(base_img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+        bg = cv2.cvtColor(base_img, cv2.COLOR_BGR2GRAY)
+        b_kps, b_desc = self.sift.detectAndCompute(bg, None)
+        ignore = rect_mask(bg.shape, self.ignore_regions)
+
+        def prep(g, valid):
+            g = cv2.GaussianBlur(g, (7, 7), 0).astype(np.float32)
+            use = (valid > 128) & (ignore > 0)
+            med = np.median(g[use]) if use.any() else 128.0
+            return g * (128.0 / max(med, 1.0)), use            # crude exposure normalisation
+
+        imgs, uses = {labels[0]: None}, {}
+        imgs[labels[0]], uses[labels[0]] = prep(bg, np.full_like(bg, 255))
+        for lb in labels[1:]:
+            w, v, _ = self._align_to(load_image(self.states[lb]), b_kps, b_desc, bg.shape, bf)
+            imgs[lb], uses[lb] = prep(w, v)
+        cur, cur_valid, H_cur = self._align_to(scene_bgr, b_kps, b_desc, bg.shape, bf)
+        cur, cur_use = prep(cur, cur_valid)
+
+        # zones: where the reference states differ from each other
+        change = np.zeros(bg.shape, np.uint8)
+        for i, a in enumerate(labels):
+            for b in labels[i + 1:]:
+                d = np.abs(imgs[a] - imgs[b])
+                change |= ((d > 28) & uses[a] & uses[b]).astype(np.uint8)
+        change = cv2.morphologyEx(change * 255, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        change = cv2.morphologyEx(change, cv2.MORPH_CLOSE, np.ones((25, 25), np.uint8))
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(change)
+        min_area = 0.004 * bg.size
+        zones = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= min_area]
+        if not zones:  # states identical apart from noise: whole image is one zone
+            lab = np.ones(bg.shape, np.int32)
+            zones = [1]
+            stats = np.array([[0, 0, 0, 0, 0], [0, 0, bg.shape[1], bg.shape[0], bg.size]])
+
+        def score(region):
+            out = []
+            for lb in labels:
+                use = region & uses[lb] & cur_use
+                d = float(np.abs(cur - imgs[lb])[use].mean()) if use.sum() > 50 else 255.0
+                out.append({"label": lb, "mean_abs_diff": round(d, 2)})
+            out.sort(key=lambda r: r["mean_abs_diff"])
+            return out
+
+        def describe(label):
+            obj, st = split_state(label)
+            return {"object": obj, "state": st} if st else {"object": None, "state": label}
+
+        zone_out = []
+        for zi, z in enumerate(zones, 1):
+            x, y, w, h = stats[z, :4]
+            ranking = score(lab == z)
+            pts = np.float32([[x, y], [x + w, y], [x + w, y + h], [x, y + h]]).reshape(-1, 1, 2)
+            # base(working scale) -> current image coords
+            H_back = np.linalg.inv(H_cur)
+            box = cv2.perspectiveTransform(pts, H_back).reshape(4, 2)
+            d0 = ranking[0]["mean_abs_diff"]
+            d1 = ranking[1]["mean_abs_diff"] if len(ranking) > 1 else 255.0
+            zone_out.append({
+                "zone": zi,
+                "bbox_xyxy": [int(box[:, 0].min()), int(box[:, 1].min()),
+                              int(box[:, 0].max()), int(box[:, 1].max())],
+                **describe(ranking[0]["label"]),
+                "matches": ranking[0]["label"],
+                "ambiguous": (d1 - d0) < max(3.0, 0.2 * d1),
+                "ranking": ranking,
+            })
+        overall = score(np.isin(lab, zones))
+        d0 = overall[0]["mean_abs_diff"]
+        d1 = overall[1]["mean_abs_diff"] if len(overall) > 1 else 255.0
+        res = {**describe(overall[0]["label"]), "matches": overall[0]["label"],
+               "ambiguous": (d1 - d0) < max(3.0, 0.2 * d1), "ranking": overall,
+               "zones": zone_out}
+        res["mixed"] = len({z["matches"] for z in zone_out if not z["ambiguous"]}) > 1
+        # foreground: what differs from the best-matching state, zone by zone
+        bg_comp = imgs[overall[0]["label"]].copy()
+        for z, zo in zip(zones, zone_out):
+            sel = lab == z
+            bg_comp[sel] = imgs[zo["matches"]][sel]
+        fg = ((np.abs(cur - bg_comp) > FG_THRESH) & cur_use).astype(np.uint8) * 255
+        fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        fg = cv2.dilate(fg, np.ones((7, 7), np.uint8))
+        H_back = np.linalg.inv(H_cur)
+        res["_foreground"] = cv2.warpPerspective(fg, H_back, (scene_bgr.shape[1], scene_bgr.shape[0]),
+                                                 flags=cv2.INTER_NEAREST)
+        return res
 
     # ---- main entry
-    def detect(self, scene_bgr: np.ndarray) -> dict:
+    def detect(self, scene_bgr: np.ndarray, debug: bool = False,
+               template_pass: bool = False) -> dict:
         H0, W0 = scene_bgr.shape[:2]
         f = min(1.0, MAX_SCENE_SIDE / max(H0, W0))
         scene = cv2.resize(scene_bgr, None, fx=f, fy=f, interpolation=cv2.INTER_AREA) if f < 1 else scene_bgr
@@ -365,111 +635,139 @@ class Detector:
         s_pts = np.float32([k.pt for k in s_kps]) if s_kps else np.zeros((0, 2), np.float32)
         bf = cv2.BFMatcher(cv2.NORM_L2)
 
+        room_state = self.compare_states(scene_bgr)
+        fg = None
+        if room_state is not None:
+            fg = room_state.pop("_foreground")
+            if f < 1:
+                fg = cv2.resize(fg, (scene.shape[1], scene.shape[0]), interpolation=cv2.INTER_NEAREST)
+
         cands: list[Candidate] = []
         for ref in self.refs:
             if len(ref.kps) >= LOW_TEXTURE_KP:
-                cands += self._feature_candidates(ref, s_kps, s_desc, s_pts, scene.shape, bf)
+                cands += self._feature_candidates(ref, s_kps, s_desc, s_pts, scene, bf)
             else:
-                cands += self._template_candidates(ref, scene)
+                cands += self._template_candidates(ref, scene, TEMPLATE_ANGLES, fg)
+        # EXPERIMENTAL second pass (off by default): colour templates for items
+        # still short of their expected count (small, blurry objects that
+        # features miss). Only where the image differs from the room-state
+        # images, so it needs state images. In tests it found some missed bags
+        # but also produced wrong boxes, so it is opt-in (--template-pass).
+        if template_pass and fg is not None:
+            found = {}
+            for c in cands:
+                if c.method == "features":
+                    found[c.item] = found.get(c.item, 0) + 1
+            for ref in self.refs:
+                exp = self.expected.get(ref.item)
+                # only items with a known count: plain objects (e.g. a brown book)
+                # otherwise match too many places
+                if len(ref.kps) >= LOW_TEXTURE_KP and exp is not None and found.get(ref.item, 0) < exp:
+                    cands += self._template_candidates(ref, scene, TEMPLATE_ANGLES, fg)
 
-        # ---- greedy global merge: best candidates first
-        cands.sort(key=lambda c: (c.method != "features", -c.score))
+        # ---- greedy global merge, best first
+        cands.sort(key=lambda c: (c.method != "features", -c.rank))
         accepted: list[Candidate] = []
-        requests: list[dict] = []
         ambiguities = set()
         for c in cands:
-            dup = False
             for a in accepted:
-                shared = len(c.inlier_ids & a.inlier_ids)
-                kp_conflict = shared > KP_OVERLAP_DUP * max(1, min(len(c.inlier_ids), len(a.inlier_ids)))
-                if c.item == a.item:
-                    if kp_conflict:
-                        dup = True
-                    elif c.ref_path == a.ref_path and c.method == "features":
-                        diag = np.linalg.norm(a.polygon[0] - a.polygon[2])
-                        if np.linalg.norm(c.polygon - a.polygon, axis=1).mean() < CORNER_DUP * diag:
-                            dup = True
-                    elif iou(c.bbox, a.bbox) > SAME_ITEM_IOU_DUP:
-                        dup = True
-                    elif c.method == "template" and iou(c.bbox, a.bbox) > 0.4:
-                        dup = True
-                else:
-                    if kp_conflict or (c.method == "template" and iou(c.bbox, a.bbox) > 0.5):
-                        dup = True
-                        ambiguities.add(tuple(sorted((c.item, a.item))))
+                dup, amb = self._same_object(c, a)
+                if amb:
+                    ambiguities.add(tuple(sorted((c.ref.display, a.ref.display))))
                 if dup:
                     break
-            if not dup:
+            else:
                 accepted.append(c)
 
+        requests: list[dict] = []
         for a, b in sorted(ambiguities):
             requests.append({"type": "extra_angles", "items": [a, b],
                              "reason": f"the same region matched both '{a}' and '{b}'. "
                                        f"Please provide angles that distinguish them."})
 
-        # ---- enforce expected counts
+        # ---- enforce expected counts (per variant first, then per item)
         by_item: dict[str, list[Candidate]] = {}
         for c in accepted:
             by_item.setdefault(c.item, []).append(c)
-        items_out = []
-        summary = {}
-        all_items = sorted({r.item for r in self.refs})
-        for item in all_items:
+        detections, summary = [], {}
+        for item in sorted({r.item for r in self.refs}):
+            disp = self.display.get(item, item)
             lst = sorted(by_item.get(item, []), key=lambda c: -c.confidence)
-            exp = self.expected.get(item)
             dropped = []
+            for (it, var), cap in self.variant_expected.items():
+                if it != item:
+                    continue
+                of_var = [c for c in lst if c.ref.variant == var]
+                if len(of_var) > cap:
+                    extra = of_var[cap:]
+                    dropped += extra
+                    extra_ids = {id(c) for c in extra}
+                    lst = [c for c in lst if id(c) not in extra_ids]
+            exp = self.expected.get(item)
             if exp is not None and len(lst) > exp:
-                dropped, lst = lst[exp:], lst[:exp]
-                requests.append({"type": "clarification", "item": item,
-                                 "reason": f"found {len(lst) + len(dropped)} candidates but "
-                                           f"{exp} expected; kept the {exp} strongest. Is the "
-                                           f"count right, or is a similar-looking object present?",
+                dropped += lst[exp:]
+                lst = lst[:exp]
+            if dropped:
+                requests.append({"type": "clarification", "item": disp,
+                                 "reason": f"found {len(lst) + len(dropped)} possible '{disp}' "
+                                           f"but expected {exp if exp is not None else len(lst)}; "
+                                           f"kept the strongest. Is the count right, or is a "
+                                           f"similar-looking object in the room?",
                                  "dropped_bboxes": [self._scale_bbox(d.bbox, f) for d in dropped]})
             if exp is not None and len(lst) < exp:
-                requests.append({"type": "extra_angles", "item": item,
-                                 "reason": f"found {len(lst)} of {exp} expected. Missing copies "
-                                           f"may be occluded, out of frame, or seen from an "
-                                           f"angle not in the references. Another room angle or "
-                                           f"reference angle would help."})
-            summary[item] = {"found": len(lst), "expected": exp}
-            # stable instance numbering: left-to-right, top-to-bottom
-            lst.sort(key=lambda c: (c.bbox[0], c.bbox[1]))
+                requests.append({"type": "extra_angles", "item": disp,
+                                 "reason": f"found {len(lst)} of {exp} expected '{disp}'. The "
+                                           f"missing ones may be hidden, out of frame, too small "
+                                           f"in this view, or seen from an angle not covered by "
+                                           f"the references. Another room angle or reference "
+                                           f"angle would help."})
+            summary[disp] = {"found": len(lst), "expected": exp}
+            states = sorted({c.ref.state for c in lst if c.ref.state})
+            if states:
+                summary[disp]["states"] = {s: sum(c.ref.state == s for c in lst) for s in states}
+            lst.sort(key=lambda c: (c.bbox[0], c.bbox[1]))   # numbering left-to-right
             for i, c in enumerate(lst, 1):
-                weak = (c.method == "features" and c.score < STRONG_INLIERS) or c.method == "template"
                 rec = {
-                    "item": item,
+                    "item": disp,
                     "instance": i,
-                    "method": c.method,
+                    "state": c.ref.state,
                     "confidence": round(c.confidence, 3),
                     "bbox_xyxy": self._scale_bbox(c.bbox, f),
                     "polygon": (c.polygon / f).round(1).tolist(),
                     "center": [round(float(c.polygon[:, 0].mean() / f), 1),
                                round(float(c.polygon[:, 1].mean() / f), 1)],
-                    "matched_reference": Path(c.ref_path).name,
-                    "support": int(c.score) if c.method == "features" else round(c.score / 100, 3),
+                    "method": c.method,
+                    "support": int(c.support) if c.method == "features" else round(c.support, 3),
                 }
-                if weak:
+                if rec["state"] is None:
+                    del rec["state"]
+                if debug:
+                    rec["debug"] = {"variant": c.ref.variant, "reference": Path(c.ref.path).name,
+                                    "color_similarity": round(c.color, 3)}
+                if c.method == "template" or c.support < STRONG_INLIERS:
                     rec["note"] = "low confidence"
-                    requests.append({"type": "extra_angles", "item": item, "instance": i,
-                                     "reason": f"{item} #{i} is a weak match "
-                                               f"({rec['method']}, support {rec['support']}). "
-                                               f"A clearer/closer view would confirm it."})
-                items_out.append(rec)
+                    requests.append({"type": "extra_angles", "item": disp, "instance": i,
+                                     "reason": f"'{disp}' #{i} is a weak match (support "
+                                               f"{rec['support']}). A clearer/closer view would "
+                                               f"confirm it."})
+                detections.append(rec)
 
         result = {
+            "escape_room": self.escape_room,
+            "room": self.room,
             "image_size": [W0, H0],
-            "detections": items_out,
+            "detections": detections,
             "summary": summary,
             "requests": self.reference_requests() + requests,
         }
-        states = self.compare_states(scene, s_kps, s_desc)
-        if states is not None:
-            result["room_state"] = states
-            if states.get("ambiguous"):
+        if room_state is not None:
+            result["room_state"] = room_state
+            if room_state["ambiguous"]:
                 result["requests"].append({
                     "type": "clarification",
-                    "reason": f"room state is unclear between '{states['ranking'][0]['state']}' "
-                              f"and '{states['ranking'][1]['state']}'.",
+                    "reason": f"overall room state is unclear between "
+                              f"'{room_state['ranking'][0]['label']}' and "
+                              f"'{room_state['ranking'][1]['label']}'.",
                 })
         return result
 
@@ -485,16 +783,24 @@ def draw(scene_bgr: np.ndarray, result: dict) -> np.ndarray:
     palette = [(0, 200, 0), (0, 128, 255), (255, 0, 200), (255, 200, 0), (0, 0, 255), (200, 0, 255)]
     items = sorted({d["item"] for d in result["detections"]})
     t = max(2, round(max(out.shape[:2]) / 600))
+
+    def label_at(text, x, y, col):
+        y = max(15, y)
+        cv2.putText(out, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.45 * t, (0, 0, 0), t + 2, cv2.LINE_AA)
+        cv2.putText(out, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.45 * t, col, t, cv2.LINE_AA)
+
+    for z in result.get("room_state", {}).get("zones", []):
+        x0, y0, x1, y1 = z["bbox_xyxy"]
+        cv2.rectangle(out, (x0, y0), (x1, y1), (255, 255, 255), 1)
+        st = z["state"] or z["matches"]
+        label_at(f'zone {z["zone"]}: {st}{"?" if z["ambiguous"] else ""}', x0 + 4, y0 + 18,
+                 (255, 255, 255))
     for d in result["detections"]:
         col = palette[items.index(d["item"]) % len(palette)]
-        poly = np.int32(np.round(d["polygon"]))
-        cv2.polylines(out, [poly], True, col, t)
+        cv2.polylines(out, [np.int32(np.round(d["polygon"]))], True, col, t)
         x0, y0 = d["bbox_xyxy"][:2]
-        label = f'{d["item"]} #{d["instance"]} ({d["confidence"]:.2f})'
-        cv2.putText(out, label, (x0, max(15, y0 - 6)), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5 * t, (0, 0, 0), t + 2, cv2.LINE_AA)
-        cv2.putText(out, label, (x0, max(15, y0 - 6)), cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5 * t, col, t, cv2.LINE_AA)
+        st = f' [{d["state"]}]' if d.get("state") else ""
+        label_at(f'{d["item"]} #{d["instance"]}{st} ({d["confidence"]:.2f})', x0, y0 - 6, col)
     return out
 
 
@@ -502,7 +808,7 @@ def draw(scene_bgr: np.ndarray, result: dict) -> np.ndarray:
 
 def grab_screen(monitor: int = 1) -> np.ndarray:
     try:
-        import mss  # optional dependency
+        import mss  # optional, free (MIT)
     except ImportError:
         sys.exit("screen capture needs `pip install mss` (or pass an image path)")
     with mss.mss() as s:
@@ -525,7 +831,7 @@ def main(argv=None):
     src.add_argument("--image", help="path to the current room image / screenshot")
     src.add_argument("--screen", action="store_true", help="grab the current screen (needs mss)")
     ap.add_argument("--monitor", type=int, default=1)
-    ap.add_argument("--config", help="room JSON config (items, refs, counts, states)")
+    ap.add_argument("--config", help="room folder or room JSON (items, refs, counts, states)")
     ap.add_argument("--ref", action="append", type=_kv, default=[],
                     metavar="ITEM=PATH", help="reference image for an item (repeatable)")
     ap.add_argument("--count", action="append", type=_kv, default=[],
@@ -533,6 +839,10 @@ def main(argv=None):
     ap.add_argument("--state", action="append", type=_kv, default=[],
                     metavar="LABEL=PATH", help="whole-room state image (repeatable)")
     ap.add_argument("--out", default="out", help="output directory")
+    ap.add_argument("--debug", action="store_true", help="include internal variant/reference info")
+    ap.add_argument("--template-pass", action="store_true",
+                    help="EXPERIMENTAL: colour-template search for items below their expected "
+                         "count, inside changed regions (needs state images; slower)")
     args = ap.parse_args(argv)
 
     det = Detector.from_config(args.config) if args.config else Detector()
@@ -542,11 +852,11 @@ def main(argv=None):
         det.set_expected(item, int(n))
     for label, p in args.state:
         det.add_state(label, p)
-    if not det.refs:
-        ap.error("give at least one --ref or a --config with items")
+    if not det.refs and not det.states:
+        ap.error("give at least one --ref / --state or a --config")
 
     scene = grab_screen(args.monitor) if args.screen else load_image(args.image)
-    result = det.detect(scene)
+    result = det.detect(scene, debug=args.debug, template_pass=args.template_pass)
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

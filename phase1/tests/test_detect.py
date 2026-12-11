@@ -42,7 +42,7 @@ def test_config_run_and_state(room, tmp_path):
     res = main(["--image", str(room / "room.png"), "--config", str(room / "room.json"),
                 "--out", str(tmp_path)])
     assert res["summary"]["padlock"] == {"found": 3, "expected": 3}
-    assert res["room_state"]["best"] == "boxes_closed"
+    assert res["room_state"]["matches"] == "boxes_closed"
     assert (tmp_path / "annotated.png").exists()
 
 
@@ -67,4 +67,4 @@ def test_expected_count_caps_detections(room):
 def test_open_state_detected(room):
     det = Detector.from_config(str(room / "room.json"))
     res = det.detect(cv2.imread(str(room / "states/open.png")))
-    assert res["room_state"]["best"] == "boxes_open"
+    assert res["room_state"]["matches"] == "boxes_open"

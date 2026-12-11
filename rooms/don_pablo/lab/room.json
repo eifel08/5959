@@ -1,0 +1,32 @@
+{
+  "escape_room": "don pablo",
+  "room": "lab",
+  "items": [
+    {
+      "name": "cocaineBag",
+      "display_name": "cocaine bag",
+      "count": 17,
+      "variants": [
+        {"name": "blue",   "refs": ["refs/cocaineBag_blue.jpg"],   "count": 5},
+        {"name": "yellow", "refs": ["refs/cocaineBag_yellow.jpg"], "count": 5},
+        {"name": "red",    "refs": ["refs/cocaineBag_red.jpg"],    "count": 7}
+      ]
+    },
+    {"name": "tapeBoxClosed", "refs": ["refs/tapeBoxClosed.jpg"], "count": 1},
+    {"name": "tapeBoxOpen",   "refs": ["refs/tapeBoxOpen.jpg"],   "count": 1},
+    {"name": "redLeatherBag", "display_name": "red leather bag", "refs": ["refs/redLeatherBag.jpg"]},
+    {"name": "dynamiteBomb",  "display_name": "dynamite bomb",   "refs": ["refs/dynamiteBomb.jpg"]},
+    {"name": "leatherBook",   "display_name": "leather book",    "refs": ["refs/leatherBook.jpg"]},
+    {"name": "yellowPadlock", "display_name": "yellow padlock",  "refs": ["refs/yellowPadlock.jpg"]},
+    {"name": "vhsTape",       "display_name": "VHS tape",        "refs": ["refs/vhsTape.jpg"]}
+  ],
+  "states": {
+    "labClosed": "states/labClosed.webp",
+    "labOpen": "states/labOpen.webp"
+  },
+  "ignore_regions": [
+    [0.0, 0.955, 1.0, 1.0],
+    [0.0, 0.0, 0.012, 1.0],
+    [0.988, 0.0, 1.0, 1.0]
+  ]
+}

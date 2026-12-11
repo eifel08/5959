@@ -1,5 +1,44 @@
 # 5959 – Escape-room object detection assistant
 
+## Project rules
+
+- **100% free and unlimited.** No paid APIs or services, no accounts, no daily, weekly or quota limits.
+  Everything runs locally with open-source libraries (OpenCV, NumPy; optional `mss`).
+- **Phase 1 first.** Single-image detection only. No camera movement, tracking, blind zones or full architecture yet.
+- **Ask for extra angles** when an item can't be identified or told apart reliably.
+- **Identical items:** use the given counts, never count one physical item twice, and keep
+  touching or partly overlapping copies separate.
+- **No autonomous camera movement during active gameplay**, in any phase.
+
+## Rooms
+
+One folder per room: `rooms/<escape_room>/<room>/` with `room.json`, `refs/` and `states/`.
+
+| Escape room | Room | Folder |
+|---|---|---|
+| don pablo | lab | `rooms/don_pablo/lab/` |
+
+```bash
+python phase1/detect.py --image frame.png --config rooms/don_pablo/lab
+python phase1/detect.py --screen --config rooms/don_pablo/lab
+```
+
+### Naming conventions
+
+- **Variants, one display name.** An item with `variants` (for example the blue, yellow and red
+  cocaine bags) is matched per variant internally. Its colour helps matching. It is **reported
+  under one name with one total** (`cocaine bag`, 17). Variant names only appear with `--debug`.
+- **`…Open` / `…Closed` = one object in two states.** `tapeBoxOpen` and `tapeBoxClosed` are the
+  object `tapeBox`, reported with `"state": "open"` or `"closed"` and counted once. This also
+  applies to room state images: `labOpen` and `labClosed` give `{"object": "lab", "state": "open"}`.
+
+### Room state zones
+
+The tool finds the regions where the state images differ from each other (for the lab: the
+doorway, the chest on the shelf, the floor hatch, and a lighting patch). It classifies each
+region separately, so a frame with the door open but the chest closed is reported as `mixed`.
+`ignore_regions` (as fractions of the image) masks the video player's timestamp and status bar.
+
 ## Phase 1 PoC: detect + locate items in a single image
 
 Scope: one still image (a file or the current screen). No camera movement, tracking,
@@ -57,6 +96,14 @@ python -m pytest -q phase1/tests
 ```
 
 ### Known limits (to check on real photos)
+
+- **CCTV-scale test (lab).** The real reference photos were pasted into the lab frame with an
+  orange cast, blur and JPEG compression. Blue bags, the tapeBox and the VHS tape were found
+  reliably down to about 110–150 px wide. **Red bags were not found** by feature matching.
+  Below about 100 px, nothing was found. Real frames with the items in place are needed to confirm.
+- `--template-pass` (experimental, off by default): a colour-template search for items below
+  their expected count, only inside regions that changed compared with the state images. It
+  found some missed bags, but also gave wrong boxes, so it is opt-in.
 
 - Plain, shiny or transparent items with few features rely on the weaker template fallback.
 - A copy that is mostly hidden (roughly >70 % covered) may be missed. You then get a
