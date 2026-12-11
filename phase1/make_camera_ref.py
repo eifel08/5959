@@ -27,7 +27,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from blobs import change_blobs  # noqa: E402
-from detect import Detector, load_image, split_state  # noqa: E402
+from detect import Detector, load_image, save_image, split_state  # noqa: E402
 
 
 def main(argv=None):
@@ -71,7 +71,7 @@ def main(argv=None):
             cv2.putText(prev, str(i), (x0, max(20, y0 - 6)), cv2.FONT_HERSHEY_SIMPLEX, 1.0,
                         (0, 255, 255), 2, cv2.LINE_AA)
             print(f"blob {i}: bbox {list(b.bbox)} area {b.area}px")
-        cv2.imwrite(args.preview, prev)
+        save_image(args.preview, prev)
         print(f"preview: {args.preview}")
         return blobs
 
@@ -98,7 +98,7 @@ def save(args, frame, fg, mask, room, cfg_path):
     cx1, cy1 = min(fg.shape[1], xs.max() + pad + 1), min(fg.shape[0], ys.max() + pad + 1)
     rgba = np.dstack([frame[cy0:cy1, cx0:cx1], mask[cy0:cy1, cx0:cx1]])
 
-    cfg = json.loads(cfg_path.read_text())
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
     base, _ = split_state(args.item)
     entry = next((e for e in cfg["items"] if e["name"] == args.item), None)
     if entry is None:
@@ -116,9 +116,9 @@ def save(args, frame, fg, mask, room, cfg_path):
     while (room / "refs_camera" / f"{stem}_{n}.png").exists():
         n += 1
     rel = f"refs_camera/{stem}_{n}.png"
-    cv2.imwrite(str(room / rel), rgba)
+    save_image(room / rel, rgba)
     target.setdefault("camera_refs", []).append(rel)
-    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n")
+    cfg_path.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
     print(f"saved {rel} ({rgba.shape[1]}x{rgba.shape[0]}) and added it to {cfg_path.name}")
     return rel
 

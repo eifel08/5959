@@ -43,7 +43,7 @@ def test_config_run_and_state(room, tmp_path):
                 "--out", str(tmp_path)])
     assert res["summary"]["padlock"] == {"found": 3, "expected": 3}
     assert res["room_state"]["matches"] == "boxes_closed"
-    assert (tmp_path / "annotated.png").exists()
+    assert {p.name for p in tmp_path.iterdir()} == {"result.json"}   # basic mode: no images
 
 
 def test_missing_copy_requests_angle(room):

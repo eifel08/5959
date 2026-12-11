@@ -10,6 +10,64 @@
   touching or partly overlapping copies separate.
 - **No autonomous camera movement during active gameplay**, in any phase.
 
+## Modes
+
+| Mode | How | Output in the `out` folder |
+|---|---|---|
+| **Basic** (default) | no flag | `result.json` only (also printed): detections, counts, room state, changes, requests |
+| **Debug** | `--debug` (same as `--debug-images`) | `result.json` + `1_raw_differences.png` (every changed pixel before filtering) + `2_filtered_differences.png` (numbered blobs after removing shadows, ignored regions and specks) + `3_annotated.png` (classifications and "unknown?" boxes) |
+
+User-facing output never shows cocaine-bag colours. `--show-internal` is a developer-only flag
+that adds internal variant/reference names.
+
+## Run it on your own Windows PC (cmd, no internet, no Claude)
+
+Everything runs locally. After the one-time setup, no internet connection is needed.
+
+**One-time setup**
+
+1. Install Python 3.10 or newer from python.org. In the installer, tick **"Add python.exe to PATH"**.
+2. Get the code. On GitHub, open repository `5959`, switch to the branch
+   `claude/sleepy-wozniak-deqzq1`, then **Code -> Download ZIP**. Unzip it, for example to `C:\5959`.
+   (Or, with Git installed: `git clone -b claude/sleepy-wozniak-deqzq1 <repo URL> C:\5959`.)
+3. Open **cmd** (Start, type `cmd`, Enter) and run:
+   ```bat
+   cd /d C:\5959
+   py -3 -m pip install -r requirements.txt
+   ```
+   If `py` is not found, use `python` instead of `py -3` everywhere.
+
+**Every run**
+
+```bat
+cd /d C:\5959
+run.bat "C:\Users\me\Desktop\frame.png"
+run.bat "C:\Users\me\Desktop\frame.png" debug
+```
+
+- The first line is basic mode. It prints the JSON and writes `C:\5959\out\result.json`.
+- Adding `debug` turns on debug mode, which also writes the three images to `C:\5959\out\`.
+- Put the image path in quotes if it contains spaces. Non-English folder names work.
+- To use another room, pass its folder as a 3rd argument:
+  `run.bat "C:\path\frame.png" debug "C:\5959\rooms\don_pablo\lab"`
+
+The same thing without `run.bat`:
+
+```bat
+py -3 phase1\detect.py --image "C:\path\frame.png" --config rooms\don_pablo\lab
+py -3 phase1\detect.py --image "C:\path\frame.png" --config rooms\don_pablo\lab --debug --out C:\results
+```
+
+To grab the screen instead of a file (needs `py -3 -m pip install mss` once):
+`py -3 phase1\detect.py --screen --config rooms\don_pablo\lab --debug`.
+
+Add a camera reference from a new frame (lists blobs and writes a numbered `blobs_preview.png`):
+
+```bat
+py -3 phase1\make_camera_ref.py --config rooms\don_pablo\lab --frame "C:\path\frame.png"
+py -3 phase1\make_camera_ref.py --config rooms\don_pablo\lab --frame "C:\path\frame.png" --blob 3 --item bomb
+```
+
 ## Rooms
 
 One folder per room: `rooms/<escape_room>/<room>/` with `room.json`, `refs/` and `states/`.
@@ -91,7 +149,8 @@ blind zones or system architecture yet. The goal is to test whether the approach
    python phase1/detect.py --screen --config room.json        # needs: pip install mss
    python phase1/detect.py --image room.jpg --ref padlock=refs/padlock.png --count padlock=3
    ```
-4. **Read the output.** `out/result.json` and `out/annotated.png` contain:
+4. **Read the output.** `out/result.json` (always) contains the fields below. With `--debug`,
+   the three debug images are written too (see "Modes").
    - `detections`: item, instance number, bbox `[x0,y0,x1,y1]`, 4-point polygon, center, confidence
    - `summary`: found vs. expected per item
    - `requests`: what the tool needs from you (`extra_angles` or `clarification`), each with a reason
@@ -140,9 +199,7 @@ python -m pytest -q phase1/tests
   object's blob. Smoothness-based removal was tried, but it also hollowed out flat dark objects, so it was dropped.
 - **Tiny items** (the phoneBookLock is ~23×16 px in this view) are only matched against blobs of
   similar size and are never reported as unknown. With so few pixels, they're the least reliable.
-- `--debug-images` writes `1_raw_differences.png` (every changed pixel before filtering),
-  `2_filtered_differences.png` (blobs after removing shadows, ignored regions and specks) and
-  `annotated.png`.
+- `--debug` writes the three debug images (see "Modes").
 - **Semi-synthetic test:** camera references pasted into the empty room at new positions,
   rotations, mirrored and resized. Found: 2 touching yellow bags as 2, the bomb, and 2 of the 3 blue bags.
   Missed: a blue bag lying 40 % *under* another on the bright floor. Its pale body is close to the

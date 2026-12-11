@@ -147,12 +147,27 @@ class Candidate:
 # ---------------------------------------------------------------- utilities
 
 def load_image(path: str, unchanged: bool = False) -> np.ndarray:
-    img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED if unchanged else cv2.IMREAD_COLOR)
+    # read via NumPy: cv2.imread cannot open non-ASCII paths on Windows
+    try:
+        data = np.fromfile(str(path), dtype=np.uint8)
+    except OSError:
+        data = np.zeros(0, np.uint8)
+    img = cv2.imdecode(data, cv2.IMREAD_UNCHANGED if unchanged else cv2.IMREAD_COLOR) \
+        if data.size else None
     if img is None:
         raise FileNotFoundError(f"cannot read image: {path}")
     if unchanged and img.ndim == 2:
         img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
     return img
+
+
+def save_image(path, img: np.ndarray) -> None:
+    """cv2.imwrite replacement that also works with non-ASCII paths on Windows."""
+    path = Path(path)
+    ok, buf = cv2.imencode(path.suffix or ".png", img)
+    if not ok:
+        raise OSError(f"cannot encode image for {path}")
+    buf.tofile(str(path))
 
 
 def object_mask(img: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -348,7 +363,7 @@ class Detector:
         cfg_path = Path(cfg_path)
         if cfg_path.is_dir():
             cfg_path = cfg_path / "room.json"
-        cfg = json.loads(cfg_path.read_text())
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
         base_dir = cfg_path.parent
         det = cls()
         det.escape_room = cfg.get("escape_room")
@@ -1031,7 +1046,11 @@ def _kv(s: str) -> tuple[str, str]:
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Phase 1: detect escape-room items in one image.")
+    ap = argparse.ArgumentParser(
+        description="Phase 1: detect escape-room items in one image (local, free).",
+        epilog="Basic mode (default) writes only result.json and prints it. "
+               "Debug mode (--debug) also writes the three images: "
+               "1_raw_differences.png, 2_filtered_differences.png, 3_annotated.png.")
     src = ap.add_mutually_exclusive_group(required=True)
     src.add_argument("--image", help="path to the current room image / screenshot")
     src.add_argument("--screen", action="store_true", help="grab the current screen (needs mss)")
@@ -1043,10 +1062,11 @@ def main(argv=None):
                     metavar="ITEM=N", help="expected number of identical copies")
     ap.add_argument("--state", action="append", type=_kv, default=[],
                     metavar="LABEL=PATH", help="whole-room state image (repeatable)")
-    ap.add_argument("--out", default="out", help="output directory")
-    ap.add_argument("--debug", action="store_true", help="include internal variant/reference info")
-    ap.add_argument("--debug-images", action="store_true",
-                    help="also write 1_raw_differences.png and 2_filtered_differences.png")
+    ap.add_argument("--out", default="out", help="output folder (default: out)")
+    ap.add_argument("--debug", "--debug-images", dest="debug_images", action="store_true",
+                    help="debug mode: also write the three diagnostic images")
+    ap.add_argument("--show-internal", action="store_true",
+                    help="developer only: add internal variant/reference names to the JSON")
     ap.add_argument("--template-pass", action="store_true",
                     help="EXPERIMENTAL: colour-template search for items below their expected "
                          "count, inside changed regions (needs state images; slower)")
@@ -1062,20 +1082,29 @@ def main(argv=None):
     if not det.refs and not det.states:
         ap.error("give at least one --ref / --state or a --config")
 
-    scene = grab_screen(args.monitor) if args.screen else load_image(args.image)
-    result = det.detect(scene, debug=args.debug, template_pass=args.template_pass,
+    try:
+        scene = grab_screen(args.monitor) if args.screen else load_image(args.image)
+    except FileNotFoundError as e:
+        ap.error(str(e))
+    result = det.detect(scene, debug=args.show_internal, template_pass=args.template_pass,
                         debug_images=args.debug_images)
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     dbg = result.pop("_debug", None)
-    if dbg is not None:
-        cv2.imwrite(str(out / "1_raw_differences.png"), draw_raw_diff(scene, dbg["raw"]))
-        cv2.imwrite(str(out / "2_filtered_differences.png"), draw_filtered(scene, dbg["filtered"], result))
-    cv2.imwrite(str(out / "annotated.png"), draw(scene, result))
-    (out / "result.json").write_text(json.dumps(result, indent=2))
+    written = [out / "result.json"]
+    if args.debug_images:
+        imgs = {"3_annotated.png": draw(scene, result)}
+        if dbg is not None:   # difference images need room-state images
+            imgs = {"1_raw_differences.png": draw_raw_diff(scene, dbg["raw"]),
+                    "2_filtered_differences.png": draw_filtered(scene, dbg["filtered"], result),
+                    **imgs}
+        for name, img in imgs.items():
+            save_image(out / name, img)
+            written.append(out / name)
+    (out / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps(result, indent=2))
-    print(f"\nwrote {out / 'result.json'} and {out / 'annotated.png'}", file=sys.stderr)
+    print("\nwrote " + ", ".join(str(w) for w in written), file=sys.stderr)
     return result
 
 
