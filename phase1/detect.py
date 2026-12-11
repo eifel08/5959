@@ -28,6 +28,11 @@ Approach (no training, works from a handful of isolated reference images):
 8. Whole-room state images are aligned to the current image. The regions in
    which the state images differ from each other become "zones", and each
    zone is classified separately (e.g. a door open while a chest is closed).
+9. Change stage (blobs.py): whatever differs from the best-matching empty-room
+   state (minus shadows) is grouped into blobs, and each blob is explained by
+   placing camera-scale references (crops from the real camera feed, made with
+   make_camera_ref.py) or, failing that, the phone photos. Unexplained changes
+   are reported so the user can say what they are.
 
 Config conventions:
 - Items with "variants" (e.g. colour versions) are matched per variant but
@@ -65,7 +70,12 @@ TEMPLATE_SCENE_SIDE = 960  # template pass works at this resolution
 TEMPLATE_ANGLES = (-25, 0, 25, 90)   # in-plane rotations tried
 TEMPLATE_MIN_COLOR = 0.35  # colour similarity needed for coloured references
 TEMPLATE_MIN_SIDE = 18     # px at template resolution; smaller is unreliable
-FG_THRESH = 25             # grey-level change vs room-state image = "something new"
+FG_THRESH = 30             # colour change vs room-state image = "something new"
+SHADOW_CHROMA = 0.035      # darker but same colour => shadow, not an object
+CHROMA_FG = 0.03           # colour-tone change that counts as new on its own
+SHADOW_MIN_RATIO = 0.55    # darker than this is a dark object, not a shadow
+MIN_UNKNOWN_FRAC = 0.0005  # unexplained change bigger than this => ask what it is
+STATE_SIDE = 960           # state comparison / change detection resolution
 KP_OVERLAP_DUP = 0.25      # fraction of shared scene keypoints => same object
 SAME_ITEM_IOU_DUP = 0.70   # other view of the same item, box IoU
 OTHER_STATE_IOU_DUP = 0.30 # open vs closed view of the same object, box IoU
@@ -98,6 +108,7 @@ class Reference:
     kps: list
     desc: np.ndarray | None
     hist: np.ndarray | None
+    camera: bool = False  # crop from the real camera feed (true scale, change stage only)
 
     @property
     def corners(self) -> np.ndarray:
@@ -253,6 +264,24 @@ def rotated_quad(shape, angle, scale, center):
     return (pts @ R.T) * scale + np.float32(center)
 
 
+def foreground_mask(cur: np.ndarray, bg: np.ndarray, use: np.ndarray) -> np.ndarray:
+    """uint8 mask of pixels that differ from the background image (both float
+    BGR, exposure-normalised). A pixel is new if its brightness/colour changed
+    a lot, or if its colour *tone* changed (grey object on beige floor).
+    Shadows (darker, same tone) are not foreground."""
+    d = np.abs(cur - bg).max(axis=2)
+    sc, sb = cur.sum(axis=2) + 1, bg.sum(axis=2) + 1
+    ratio = sc / sb
+    chroma = np.abs(cur / sc[..., None] - bg / sb[..., None]).max(axis=2)
+    bright = np.minimum(sc, sb) > 3 * 45            # tone is unreliable in the dark
+    shadow = (ratio > SHADOW_MIN_RATIO) & (ratio < 0.92) & (chroma < SHADOW_CHROMA)
+    fg = (((d > FG_THRESH) & ~shadow) | ((chroma > CHROMA_FG) & bright)) & use
+    fg = fg.astype(np.uint8) * 255
+    fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+    return fg
+
+
 def rect_mask(shape, regions) -> np.ndarray:
     """uint8 mask (255 = use) with fractional [x0,y0,x1,y1] regions blanked."""
     h, w = shape[:2]
@@ -278,7 +307,8 @@ class Detector:
 
     # ---- setup
     def add_reference(self, name: str, path: str, *, variant: str | None = None,
-                      display: str | None = None, item: str | None = None):
+                      display: str | None = None, item: str | None = None,
+                      camera: bool = False):
         """name follows the Open/Closed convention unless item is given."""
         base, state = split_state(name)
         item = item or base
@@ -286,6 +316,10 @@ class Detector:
         self.display.setdefault(item, display)
         raw = load_image(path, unchanged=True)
         bgr, mask = object_mask(raw)
+        if camera:  # keep true camera scale; used by the change stage only
+            self.refs.append(Reference(item, self.display[item], variant, state, str(path),
+                                       bgr, mask, [], None, hue_hist(bgr, mask), camera=True))
+            return
         if min(bgr.shape[:2]) < REF_MIN_SIDE:
             f = REF_MIN_SIDE / min(bgr.shape[:2])
             bgr = cv2.resize(bgr, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
@@ -327,9 +361,13 @@ class Detector:
                 det.display[item] = it["display_name"]
             for r in refs_of(it):
                 det.add_reference(name, str(base_dir / r))
+            for r in it.get("camera_refs", []):
+                det.add_reference(name, str(base_dir / r), camera=True)
             for v in it.get("variants", []):
                 for r in refs_of(v):
                     det.add_reference(name, str(base_dir / r), variant=v["name"])
+                for r in v.get("camera_refs", []):
+                    det.add_reference(name, str(base_dir / r), variant=v["name"], camera=True)
                 if v.get("count") is not None:
                     det.set_expected(item, int(v["count"]), variant=v["name"])
             if it.get("count") is not None:
@@ -342,7 +380,7 @@ class Detector:
     def reference_requests(self) -> list[dict]:
         reqs = []
         for r in self.refs:
-            if len(r.kps) < LOW_TEXTURE_KP:
+            if not r.camera and len(r.kps) < LOW_TEXTURE_KP:
                 reqs.append({
                     "type": "extra_angles",
                     "item": r.display,
@@ -513,6 +551,7 @@ class Detector:
 
     # ---- room-level state comparison (per changing zone)
     def _align_to(self, img, base_kps, base_desc, base_shape, bf):
+        """Warp img (BGR) onto the base state image. Returns (bgr, valid, H)."""
         g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         kps, desc = self.sift.detectAndCompute(g, None)
         H = None
@@ -527,57 +566,72 @@ class Detector:
         if H is None:  # fall back to a plain resize
             sx, sy = size[0] / g.shape[1], size[1] / g.shape[0]
             H = np.float64([[sx, 0, 0], [0, sy, 0], [0, 0, 1]])
-        warped = cv2.warpPerspective(g, H, size)
+        warped = cv2.warpPerspective(img, H, size)
         valid = cv2.warpPerspective(np.full_like(g, 255), H, size, flags=cv2.INTER_NEAREST)
         return warped, valid, H
+
+    def _state_base(self):
+        """Load and align the state images once (cached)."""
+        if getattr(self, "_state_cache", None) is not None:
+            return self._state_cache
+        bf = cv2.BFMatcher(cv2.NORM_L2)
+        labels = list(self.states)
+        base_img = load_image(self.states[labels[0]])
+        k = min(1.0, STATE_SIDE / max(base_img.shape[:2]))
+        base_img = cv2.resize(base_img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
+        b_kps, b_desc = self.sift.detectAndCompute(cv2.cvtColor(base_img, cv2.COLOR_BGR2GRAY), None)
+        ignore = rect_mask(base_img.shape, self.ignore_regions)
+        imgs = {labels[0]: (base_img, np.full(base_img.shape[:2], 255, np.uint8))}
+        for lb in labels[1:]:
+            w, v, _ = self._align_to(load_image(self.states[lb]), b_kps, b_desc, base_img.shape, bf)
+            imgs[lb] = (w, v)
+        self._state_cache = (labels, base_img.shape, b_kps, b_desc, ignore, imgs)
+        return self._state_cache
 
     def compare_states(self, scene_bgr) -> dict | None:
         if not self.states:
             return None
         bf = cv2.BFMatcher(cv2.NORM_L2)
-        labels = list(self.states)
-        base_img = load_image(self.states[labels[0]])
-        k = min(1.0, 960 / max(base_img.shape[:2]))          # work at ~960 px
-        base_img = cv2.resize(base_img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
-        bg = cv2.cvtColor(base_img, cv2.COLOR_BGR2GRAY)
-        b_kps, b_desc = self.sift.detectAndCompute(bg, None)
-        ignore = rect_mask(bg.shape, self.ignore_regions)
+        labels, bshape, b_kps, b_desc, ignore, raw = self._state_base()
 
-        def prep(g, valid):
-            g = cv2.GaussianBlur(g, (7, 7), 0).astype(np.float32)
+        def prep(bgr, valid):
+            """Blurred float BGR, exposure-normalised per channel, + usable mask."""
+            x = cv2.GaussianBlur(bgr, (5, 5), 0).astype(np.float32)
             use = (valid > 128) & (ignore > 0)
-            med = np.median(g[use]) if use.any() else 128.0
-            return g * (128.0 / max(med, 1.0)), use            # crude exposure normalisation
+            for c in range(3):
+                med = np.median(x[:, :, c][use]) if use.any() else 128.0
+                x[:, :, c] *= 128.0 / max(med, 1.0)
+            return x, use
 
-        imgs, uses = {labels[0]: None}, {}
-        imgs[labels[0]], uses[labels[0]] = prep(bg, np.full_like(bg, 255))
-        for lb in labels[1:]:
-            w, v, _ = self._align_to(load_image(self.states[lb]), b_kps, b_desc, bg.shape, bf)
-            imgs[lb], uses[lb] = prep(w, v)
-        cur, cur_valid, H_cur = self._align_to(scene_bgr, b_kps, b_desc, bg.shape, bf)
-        cur, cur_use = prep(cur, cur_valid)
+        imgs, uses = {}, {}
+        for lb in labels:
+            imgs[lb], uses[lb] = prep(*raw[lb])
+        cur_raw, cur_valid, H_cur = self._align_to(scene_bgr, b_kps, b_desc, bshape, bf)
+        cur, cur_use = prep(cur_raw, cur_valid)
+        grey = {lb: v.mean(axis=2) for lb, v in imgs.items()}
+        cur_g = cur.mean(axis=2)
 
         # zones: where the reference states differ from each other
-        change = np.zeros(bg.shape, np.uint8)
+        change = np.zeros(bshape[:2], np.uint8)
         for i, a in enumerate(labels):
             for b in labels[i + 1:]:
-                d = np.abs(imgs[a] - imgs[b])
+                d = np.abs(grey[a] - grey[b])
                 change |= ((d > 28) & uses[a] & uses[b]).astype(np.uint8)
         change = cv2.morphologyEx(change * 255, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
         change = cv2.morphologyEx(change, cv2.MORPH_CLOSE, np.ones((25, 25), np.uint8))
         n, lab, stats, _ = cv2.connectedComponentsWithStats(change)
-        min_area = 0.004 * bg.size
+        min_area = 0.004 * lab.size
         zones = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= min_area]
         if not zones:  # states identical apart from noise: whole image is one zone
-            lab = np.ones(bg.shape, np.int32)
+            lab = np.ones(bshape[:2], np.int32)
             zones = [1]
-            stats = np.array([[0, 0, 0, 0, 0], [0, 0, bg.shape[1], bg.shape[0], bg.size]])
+            stats = np.array([[0, 0, 0, 0, 0], [0, 0, bshape[1], bshape[0], lab.size]])
 
         def score(region):
             out = []
             for lb in labels:
                 use = region & uses[lb] & cur_use
-                d = float(np.abs(cur - imgs[lb])[use].mean()) if use.sum() > 50 else 255.0
+                d = float(np.abs(cur_g - grey[lb])[use].mean()) if use.sum() > 50 else 255.0
                 out.append({"label": lb, "mean_abs_diff": round(d, 2)})
             out.sort(key=lambda r: r["mean_abs_diff"])
             return out
@@ -586,13 +640,12 @@ class Detector:
             obj, st = split_state(label)
             return {"object": obj, "state": st} if st else {"object": None, "state": label}
 
+        H_back = np.linalg.inv(H_cur)
         zone_out = []
         for zi, z in enumerate(zones, 1):
             x, y, w, h = stats[z, :4]
             ranking = score(lab == z)
             pts = np.float32([[x, y], [x + w, y], [x + w, y + h], [x, y + h]]).reshape(-1, 1, 2)
-            # base(working scale) -> current image coords
-            H_back = np.linalg.inv(H_cur)
             box = cv2.perspectiveTransform(pts, H_back).reshape(4, 2)
             d0 = ranking[0]["mean_abs_diff"]
             d1 = ranking[1]["mean_abs_diff"] if len(ranking) > 1 else 255.0
@@ -612,18 +665,65 @@ class Detector:
                "ambiguous": (d1 - d0) < max(3.0, 0.2 * d1), "ranking": overall,
                "zones": zone_out}
         res["mixed"] = len({z["matches"] for z in zone_out if not z["ambiguous"]}) > 1
+
         # foreground: what differs from the best-matching state, zone by zone
-        bg_comp = imgs[overall[0]["label"]].copy()
+        bg = imgs[overall[0]["label"]].copy()
         for z, zo in zip(zones, zone_out):
             sel = lab == z
-            bg_comp[sel] = imgs[zo["matches"]][sel]
-        fg = ((np.abs(cur - bg_comp) > FG_THRESH) & cur_use).astype(np.uint8) * 255
-        fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-        fg = cv2.dilate(fg, np.ones((7, 7), np.uint8))
-        H_back = np.linalg.inv(H_cur)
-        res["_foreground"] = cv2.warpPerspective(fg, H_back, (scene_bgr.shape[1], scene_bgr.shape[0]),
+            bg[sel] = imgs[zo["matches"]][sel]
+        res["_foreground"] = cv2.warpPerspective(foreground_mask(cur, bg, cur_use), H_back,
+                                                 (scene_bgr.shape[1], scene_bgr.shape[0]),
                                                  flags=cv2.INTER_NEAREST)
         return res
+
+    # ---- change detection + identification (see blobs.py)
+    def foreground(self, scene_bgr: np.ndarray) -> np.ndarray | None:
+        """uint8 mask of what differs from the room-state images (None if none)."""
+        rs = self.compare_states(scene_bgr)
+        return None if rs is None else rs["_foreground"]
+
+    def _change_stage(self, scene, fg, accepted: list, f: float) -> list[dict]:
+        from blobs import LARGE_BLOB_FRAC, change_blobs, explain_blob
+        H, W = scene.shape[:2]
+        covered = np.zeros((H, W), np.uint8)
+        for c in accepted:
+            cv2.fillPoly(covered, [np.int32(np.round(c.polygon))], 255)
+        refs = [r for r in self.refs]
+        cache = getattr(self, "_orient_cache", None)
+        if cache is None:
+            cache = self._orient_cache = {}
+        changes = []
+        for i, b in enumerate(change_blobs(fg), 1):
+            x0, y0, x1, y1 = b.bbox
+            rec = {"change": i, "bbox_xyxy": self._scale_bbox(b.bbox, f),
+                   "area_px": int(b.area / f / f)}
+            inside = (covered[y0:y1, x0:x1][b.mask > 0] > 0).mean()
+            if inside > 0.5:
+                rec["kind"] = "explained_by_features"
+                changes.append(rec)
+                continue
+            if b.area > LARGE_BLOB_FRAC * H * W:
+                rec["kind"] = "large_change"       # person / moved furniture: not identified
+                changes.append(rec)
+                continue
+            placements, leftover = explain_blob(b, scene, refs, cache)
+            for p in placements:
+                conf = p.score * (0.95 if p.ref.camera else 0.75)
+                accepted.append(Candidate(p.ref, "change+camera_ref" if p.ref.camera else
+                                          "change+photo_ref", p.polygon, p.score,
+                                          color=p.color, confidence=float(conf)))
+            rec["identified"] = [p.ref.display for p in placements]
+            left = int((leftover > 0).sum())
+            if left > max(0.35 * b.area, MIN_UNKNOWN_FRAC * H * W):
+                rec["kind"] = "unidentified" if not placements else "partly_identified"
+                if placements:   # leftover still big: report it too
+                    changes.append(dict(rec))
+                    rec = {"change": i, "bbox_xyxy": rec["bbox_xyxy"], "kind": "unidentified",
+                           "area_px": int(left / f / f)}
+            else:
+                rec["kind"] = "identified"
+            changes.append(rec)
+        return changes
 
     # ---- main entry
     def detect(self, scene_bgr: np.ndarray, debug: bool = False,
@@ -645,6 +745,8 @@ class Detector:
 
         cands: list[Candidate] = []
         for ref in self.refs:
+            if ref.camera:
+                continue
             if len(ref.kps) >= LOW_TEXTURE_KP:
                 cands += self._feature_candidates(ref, s_kps, s_desc, s_pts, scene, bf)
             else:
@@ -660,6 +762,8 @@ class Detector:
                 if c.method == "features":
                     found[c.item] = found.get(c.item, 0) + 1
             for ref in self.refs:
+                if ref.camera:
+                    continue
                 exp = self.expected.get(ref.item)
                 # only items with a known count: plain objects (e.g. a brown book)
                 # otherwise match too many places
@@ -680,7 +784,21 @@ class Detector:
             else:
                 accepted.append(c)
 
+        # ---- change stage: identify what is new compared with the empty room
+        changes = []
+        if fg is not None:
+            changes = self._change_stage(scene, fg, accepted, f)
+
         requests: list[dict] = []
+        for ch in changes:
+            if ch["kind"] == "unidentified":
+                requests.append({
+                    "type": "clarification",
+                    "bbox_xyxy": ch["bbox_xyxy"],
+                    "reason": f"unidentified object at {ch['bbox_xyxy']} (change #{ch['change']}). "
+                              f"What is it? It can then be added as a camera reference "
+                              f"(make_camera_ref.py).",
+                })
         for a, b in sorted(ambiguities):
             requests.append({"type": "extra_angles", "items": [a, b],
                              "reason": f"the same region matched both '{a}' and '{b}'. "
@@ -739,13 +857,16 @@ class Detector:
                                round(float(c.polygon[:, 1].mean() / f), 1)],
                     "method": c.method,
                     "support": int(c.support) if c.method == "features" else round(c.support, 3),
+                    "reference": "camera" if c.ref.camera else "photo",
                 }
                 if rec["state"] is None:
                     del rec["state"]
                 if debug:
                     rec["debug"] = {"variant": c.ref.variant, "reference": Path(c.ref.path).name,
                                     "color_similarity": round(c.color, 3)}
-                if c.method == "template" or c.support < STRONG_INLIERS:
+                weak = (c.method == "features" and c.support < STRONG_INLIERS) or \
+                    c.method in ("template", "change+photo_ref")
+                if weak:
                     rec["note"] = "low confidence"
                     requests.append({"type": "extra_angles", "item": disp, "instance": i,
                                      "reason": f"'{disp}' #{i} is a weak match (support "
@@ -761,6 +882,8 @@ class Detector:
             "summary": summary,
             "requests": self.reference_requests() + requests,
         }
+        if fg is not None:
+            result["changes"] = changes
         if room_state is not None:
             result["room_state"] = room_state
             if room_state["ambiguous"]:
@@ -796,6 +919,11 @@ def draw(scene_bgr: np.ndarray, result: dict) -> np.ndarray:
         st = z["state"] or z["matches"]
         label_at(f'zone {z["zone"]}: {st}{"?" if z["ambiguous"] else ""}', x0 + 4, y0 + 18,
                  (255, 255, 255))
+    for ch in result.get("changes", []):
+        if ch["kind"] == "unidentified":
+            x0, y0, x1, y1 = ch["bbox_xyxy"]
+            cv2.rectangle(out, (x0, y0), (x1, y1), (0, 0, 255), t)
+            label_at(f'unknown? (change {ch["change"]})', x0, y1 + 18 * t // 2, (0, 0, 255))
     for d in result["detections"]:
         col = palette[items.index(d["item"]) % len(palette)]
         cv2.polylines(out, [np.int32(np.round(d["polygon"]))], True, col, t)

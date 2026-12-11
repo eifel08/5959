@@ -12,22 +12,26 @@
           "refs": [
             "refs/cocaineBag_blue.jpg"
           ],
-          "count": 5
+          "count": 5,
+          "camera_refs": [
+            "refs_camera/cocaineBag_blue_1.png"
+          ]
         },
         {
           "name": "yellow",
           "refs": [
             "refs/cocaineBag_yellow.jpg"
           ],
-          "count": 5
+          "count": 5,
+          "camera_refs": [
+            "refs_camera/cocaineBag_yellow_1.png"
+          ]
         },
         {
           "name": "red",
           "refs": [
             "refs/cocaineBag_red.jpg",
-            "refs/cocaineBag_red_side.jpg",
-            "refs/cocaineBag_red_folded.jpg",
-            "refs/cocaineBag_red_camera.png"
+            "refs/cocaineBag_red_side.jpg"
           ],
           "count": 7
         }
@@ -38,7 +42,10 @@
       "refs": [
         "refs/tapeBoxClosed.jpg"
       ],
-      "count": 1
+      "count": 1,
+      "camera_refs": [
+        "refs_camera/tapeBoxClosed_1.png"
+      ]
     },
     {
       "name": "tapeBoxOpen",
@@ -50,8 +57,7 @@
     {
       "name": "bag",
       "refs": [
-        "refs/bag.jpg",
-        "refs/bag_top.png"
+        "refs/bag.jpg"
       ],
       "count": 1
     },
@@ -60,13 +66,17 @@
       "refs": [
         "refs/bomb.jpg"
       ],
-      "count": 1
+      "count": 1,
+      "camera_refs": [
+        "refs_camera/bomb_1.png"
+      ]
     },
     {
       "name": "phoneBook",
       "refs": [
         "refs/phoneBook.jpg",
-        "refs/phoneBook_back.jpg"
+        "refs/phoneBook_back.jpg",
+        "refs/phoneBook_side.png"
       ],
       "count": 1
     },

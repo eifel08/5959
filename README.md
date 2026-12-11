@@ -32,6 +32,31 @@ python phase1/detect.py --screen --config rooms/don_pablo/lab
   object `tapeBox`, reported with `"state": "open"` or `"closed"` and counted once. This also
   applies to room state images: `labOpen` and `labClosed` give `{"object": "lab", "state": "open"}`.
 
+### Change detection + camera-scale references (main path for CCTV frames)
+
+At real camera resolution an item is only ~100–170 px across, so the phone reference photos
+rarely match. The main path is:
+
+1. **What changed:** compare the frame with the empty-room state images (`labOpen` / `labClosed`),
+   ignoring shadows. Each group of changed pixels is a *blob*.
+2. **What it is:** place **camera references** (RGBA crops cut from real camera frames: same blur,
+   compression and orange light) into each blob, over rotations, mirroring and ±30 % size. Items
+   without a camera reference yet fall back to the phone photos (stricter threshold, low confidence).
+3. **How many:** each placed item "uses up" its pixels and the search repeats. So two touching or
+   overlapping copies become 2, and one item is never counted twice.
+4. **Unknown:** any change left unexplained is reported as a `clarification` request with its
+   box. Say what it is, then make it a camera reference:
+
+```bash
+python phase1/make_camera_ref.py --config rooms/don_pablo/lab --frame frame.webp            # list numbered blobs + preview
+python phase1/make_camera_ref.py --config rooms/don_pablo/lab --frame frame.webp --blob 3 --item bomb
+python phase1/make_camera_ref.py --config rooms/don_pablo/lab --frame frame.webp --blob 1 --item cocaineBag --variant yellow
+python phase1/make_camera_ref.py --config rooms/don_pablo/lab --frame frame.webp --blob 4 --item cocaineBag --variant blue --bbox 1380,530,1460,650
+```
+
+The output's `changes` list shows every blob and whether it was identified. The more camera
+references each item has (different poses and places in the room), the better.
+
 ### Room state zones
 
 The tool finds the regions where the state images differ from each other (for the lab: the
@@ -101,11 +126,19 @@ python -m pytest -q phase1/tests
   orange cast, blur and JPEG compression. Blue bags, the tapeBox and the VHS tape were found
   reliably down to about 110–150 px wide. **Red bags were not found** by feature matching.
   Below about 100 px, nothing was found. Real frames with the items in place are needed to confirm.
-- **First real frame** (`rooms/don_pablo/lab/frames/`, bomb + 2 bags in place, ~100–170 px each):
-  **nothing was identified**, with or without `--template-pass`. At that size and compression the
-  items have almost no fine texture, so phone-photo references don't match. Change detection against
-  the empty-room state images *does* find all the item locations (plus one unidentified object
-  next to the chest).
+- **First real frame** (`rooms/don_pablo/lab/frames/`): phone-photo matching identified nothing.
+  With change detection + camera references cut from that frame, all 4 items are found (bomb,
+  2 cocaine bags, tapeBox closed). That is circular, so it only shows the pipeline works.
+- **Semi-synthetic test:** camera references pasted into the empty room at new positions,
+  rotations, mirrored and resized. Found: 2 touching yellow bags as 2, the bomb, and 2 of the 3 blue bags.
+  Missed: a blue bag lying 40 % *under* another on the bright floor. Its pale body is close to the
+  floor colour, so little of it registers as changed. It is reported as an unidentified object
+  instead of being lost. No false detections. About 6–9 s per frame on 4 CPU cores.
+- **Items without camera references yet** (red bags, bag, phoneBook, phoneBookLock, tape,
+  tapeBox open) still rely on phone photos and will often be reported as unidentified until a
+  camera reference exists.
+- **Moved furniture or people** show up as changes too. Very large changes are reported as
+  `large_change` and not identified.
 - `--template-pass` (experimental, off by default): a colour-template search for items below
   their expected count, only inside regions that changed compared with the state images. It
   found some missed bags, but also gave wrong boxes, so it is opt-in.
