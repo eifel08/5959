@@ -17,6 +17,22 @@
 | **Basic** (default) | no flag | `result.json` only (also printed): detections, counts, room state, changes, requests |
 | **Debug** | `--debug` (same as `--debug-images`) | `result.json` + `1_raw_differences.png` (every changed pixel before filtering) + `2_filtered_differences.png` (numbered blobs after removing shadows, ignored regions and specks) + `3_annotated.png` (classifications and "unknown?" boxes) |
 
+Both modes print how long the run took at the end of the console output, step by step:
+
+```
+Runtime:
+  startup (loading libraries)    3.27 s
+  load room + references         1.85 s
+  load image                     0.02 s
+  detection                     12.94 s
+  save results                   0.00 s
+  --------------------------------------
+  TOTAL (end to end)            18.08 s
+```
+
+The same numbers are saved in `result.json` under `runtime_seconds`. The timing goes to the
+error stream (stderr), so the JSON printed on the normal output stays clean for other programs.
+
 User-facing output never shows cocaine-bag colours. `--show-internal` is a developer-only flag
 that adds internal variant/reference names.
 
@@ -176,6 +192,7 @@ blind zones or system architecture yet. The goal is to test whether the approach
    - `summary`: found vs. expected per item
    - `requests`: what the tool needs from you (`extra_angles` or `clarification`), each with a reason
    - `room_state`: the closest whole-room state image, if any were given
+   - `runtime_seconds`: time per step and `total` (end to end), also printed to the console
 
 ### How it avoids double-counting and still separates touching/overlapping copies
 

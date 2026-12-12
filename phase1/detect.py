@@ -51,10 +51,13 @@ import json
 import re
 import sys
 from dataclasses import dataclass, field
+import time
 from pathlib import Path
 
-import cv2
-import numpy as np
+_T_START = time.perf_counter()   # before the heavy imports: startup time is reported too
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
 
 # ---------------------------------------------------------------- parameters
 
@@ -1173,7 +1176,21 @@ def _kv(s: str) -> tuple[str, str]:
     return k.strip(), v.strip()
 
 
-def main(argv=None):
+def format_runtime(times: dict) -> str:
+    """Console block with the time of each step and the total, in seconds."""
+    names = {"startup": "startup (loading libraries)", "load_room": "load room + references",
+             "load_image": "load image", "detect": "detection", "save": "save results",
+             "total": "TOTAL (end to end)"}
+    w = max(len(names[k]) for k in times)
+    lines = ["", "Runtime:"]
+    for k, v in times.items():
+        if k == "total":
+            lines.append("  " + "-" * (w + 10))
+        lines.append(f"  {names[k]:<{w}} {v:7.2f} s")
+    return "\n".join(lines)
+
+
+def main(argv=None, started: float | None = None):
     ap = argparse.ArgumentParser(
         description="Phase 1: detect escape-room items in one image (local, free).",
         epilog="Basic mode (default) writes only result.json and prints it. "
@@ -1200,6 +1217,10 @@ def main(argv=None):
                          "count, inside changed regions (needs state images; slower)")
     args = ap.parse_args(argv)
 
+    t0 = time.perf_counter()
+    times = {}
+    if started is not None:                          # run from the command line
+        times["startup"] = t0 - started
     det = Detector.from_config(args.config) if args.config else Detector()
     for item, p in args.ref:
         det.add_reference(item, p)
@@ -1210,12 +1231,18 @@ def main(argv=None):
     if not det.refs and not det.states:
         ap.error("give at least one --ref / --state or a --config")
 
+    t1 = time.perf_counter()
+    times["load_room"] = t1 - t0
     try:
         scene = grab_screen(args.monitor) if args.screen else load_image(args.image)
     except FileNotFoundError as e:
         ap.error(str(e))
+    t2 = time.perf_counter()
+    times["load_image"] = t2 - t1
     result = det.detect(scene, debug=args.show_internal, template_pass=args.template_pass,
                         debug_images=args.debug_images)
+    t3 = time.perf_counter()
+    times["detect"] = t3 - t2
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -1230,11 +1257,17 @@ def main(argv=None):
         for name, img in imgs.items():
             save_image(out / name, img)
             written.append(out / name)
+    end = time.perf_counter()
+    times["save"] = end - t3
+    times["total"] = end - (started if started is not None else t0)
+    result["runtime_seconds"] = {k: round(v, 3) for k, v in times.items()}
     (out / "result.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
     print(json.dumps(result, indent=2))
     print("\nwrote " + ", ".join(str(w) for w in written), file=sys.stderr)
+    # console only (stderr), so the JSON on stdout stays machine-readable
+    print(format_runtime(times), file=sys.stderr)
     return result
 
 
 if __name__ == "__main__":
-    main()
+    main(started=_T_START)
