@@ -246,6 +246,30 @@ python -m pytest -q phase1/tests
   numbers with the new code but without this frame's training are still poor (8 "cocaine bags",
   mostly wrong), so **new lighting conditions need at least one trained frame.** Frames 1 and 2
   are still correct.
+- **Fourth real frame** (`frame_13-29-51`, bomb standing on the left table, bag on the green
+  fabric). The first run was badly wrong: the bag was read as 6–7 cocaine bags, the bomb as a
+  cocaine bag, one cocaine bag was counted twice, and a strip at the right picture edge was an
+  "unknown". Causes and fixes:
+  - Inside a big changed area every template is "100 % covered", so position inside a change
+    counted more than appearance. Now a placement must also **fit at its edges**: just outside
+    its outline there must be background or items already placed, not more unexplained change.
+    Clean-edged items are placed first, so neighbours of squeezed items are explained before them.
+  - Camera references must also **look like** the item (appearance match ≥ 0.60) and have
+    similar colours (≥ 0.50; not for tiny crops like the padlock).
+  - Big blobs were searched so small that a cocaine bag was ~11 px wide. Each reference is now
+    searched at a resolution where it is at least 16 px (a small image pyramid), which keeps the
+    time per frame about the same as before.
+  - One reference cut from frame 3 (`cocaineBag_blue_2`) contained red leather of the bag under
+    it. It was cleaned to the blue band + white body.
+  - The player's blue side bars are now found in each image, because screen grabs differ in
+    width (1891 vs 1912 px). The picture edge next to them is ignored.
+  Held-out result (new code, no training on this frame): **no wrong identifications**. Both
+  cocaine bags and the phoneBookLock are found. The bomb (new upright pose), the bag (new
+  pose), the phoneBook and the two unknown objects are reported as unknown, so the tool asks
+  instead of guessing. After training (references for the upright bomb, the phoneBook, the bag
+  on the fabric and the blue bag on the right table, plus the frame as a background), every
+  item listed for this frame is found, and the sack object and the right-table object are
+  unknown, as expected.
 - **Dark items on dark furniture** (the phoneBook on the left table in frame 2) change the image
   only slightly (difference ~7–14, against ~1–3 noise there), below the normal threshold. A
   separate *weak-change* pass looks for these in dark areas only. It is checked only against

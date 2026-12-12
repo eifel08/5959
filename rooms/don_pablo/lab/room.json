@@ -16,7 +16,8 @@
           "camera_refs": [
             "refs_camera/cocaineBag_blue_1.png",
             "refs_camera/cocaineBag_blue_2.png",
-            "refs_camera/cocaineBag_blue_3.png"
+            "refs_camera/cocaineBag_blue_3.png",
+            "refs_camera/cocaineBag_blue_4.png"
           ]
         },
         {
@@ -71,7 +72,8 @@
       "count": 1,
       "camera_refs": [
         "refs_camera/bag_1.png",
-        "refs_camera/bag_2.png"
+        "refs_camera/bag_2.png",
+        "refs_camera/bag_3.png"
       ]
     },
     {
@@ -82,7 +84,8 @@
       "count": 1,
       "camera_refs": [
         "refs_camera/bomb_1.png",
-        "refs_camera/bomb_2.png"
+        "refs_camera/bomb_2.png",
+        "refs_camera/bomb_3.png"
       ]
     },
     {
@@ -95,7 +98,8 @@
       "count": 1,
       "camera_refs": [
         "refs_camera/phoneBook_1.png",
-        "refs_camera/phoneBook_2.png"
+        "refs_camera/phoneBook_2.png",
+        "refs_camera/phoneBook_3.png"
       ]
     },
     {
@@ -183,6 +187,35 @@
           315,
           1685,
           380
+        ]
+      ]
+    },
+    {
+      "image": "frames/frame_13-29-51.webp",
+      "exclude": [
+        [
+          610,
+          0,
+          730,
+          140
+        ],
+        [
+          355,
+          165,
+          700,
+          475
+        ],
+        [
+          1540,
+          270,
+          1770,
+          565
+        ],
+        [
+          850,
+          845,
+          1250,
+          1077
         ]
       ]
     }

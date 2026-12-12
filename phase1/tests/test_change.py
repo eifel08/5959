@@ -149,9 +149,36 @@ def test_third_real_frame(det):
 def test_add_background_frame(tmp_path):
     room = tmp_path / "lab"
     shutil.copytree(LAB, room)
+    before = len(Detector.from_config(str(room)).background_frames)
     rel = make_camera_ref.main(["--config", str(room), "--frame", str(room / "frames" / FRAME.name),
                                 "--add-background", "--exclude", "300,80,1600,700"])
     cfg = json.loads((room / "room.json").read_text(encoding="utf-8"))
     entry = next(b for b in cfg["background_frames"] if b["image"] == rel)
     assert entry["exclude"] == [[300, 80, 1600, 700]]
-    assert len(Detector.from_config(str(room)).background_frames) == 2
+    assert len(Detector.from_config(str(room)).background_frames) == before + 1
+
+
+FRAME4 = LAB / "frames" / "frame_13-29-51.webp"
+
+
+def test_fourth_real_frame(det):
+    """Frame 4 (trained): bomb standing on the left table, phoneBook and a
+    cocaine bag next to it, phoneBookLock on the chest above, the bag on the
+    green fabric, a cocaine bag + an unknown object on the right table, an
+    unknown object in the sack. The bag must not be split into cocaine bags."""
+    res = det.detect(load_image(FRAME4))
+    found = {k: v["found"] for k, v in res["summary"].items() if v["found"]}
+    assert found == {"bag": 1, "bomb": 1, "cocaine bag": 2, "phoneBook": 1, "phoneBookLock": 1}
+    unknown = [c["bbox_xyxy"] for c in res["changes"] if c["kind"] == "unidentified"]
+    assert len(unknown) == 2
+    assert any(600 <= x0 <= 700 and y0 < 50 for x0, y0, _, _ in unknown)        # sack
+    assert any(1500 <= x0 <= 1600 and 400 <= y0 <= 500 for x0, y0, _, _ in unknown)  # right table
+    bag = next(d for d in res["detections"] if d["item"] == "bag")
+    assert bag["bbox_xyxy"][1] > 800                      # on the green fabric
+
+
+def test_player_side_bars_are_not_changes(det):
+    """Screen grabs differ in width; the player's flat side bars and the picture
+    edge next to them must never show up as a change."""
+    blobs = change_blobs(det.foreground(load_image(FRAME4)))
+    assert all(b.bbox[2] < 1850 for b in blobs)

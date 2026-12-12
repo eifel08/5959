@@ -76,6 +76,8 @@ TEMPLATE_MIN_SIDE = 18     # px at template resolution; smaller is unreliable
 FG_THRESH = 30             # colour change vs room-state image = "something new"
 SHADOW_CHROMA = 0.035      # darker but same colour => shadow, not an object
 CHROMA_FG = 0.03           # colour-tone change that counts as new on its own
+BORDER_STD = 8             # a player side bar: columns this flat (std of colour)
+BORDER_MARGIN = 24         # px of picture next to a side bar that are ignored
 EDGE_MARGIN = 6            # px (state resolution) ignored next to image borders / overlays
 ALIGN_TOL = 1              # px (at state resolution) of misalignment tolerated
 LIGHT_WINDOW = 61          # px window for local lighting compensation (state resolution)
@@ -358,6 +360,27 @@ def weak_mask(cur: np.ndarray, bg: np.ndarray, use: np.ndarray) -> np.ndarray:
     w = ((d > WEAK_THRESH) & dark & use).astype(np.uint8) * 255
     w = cv2.morphologyEx(w, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     return cv2.morphologyEx(w, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+
+
+def video_area(img: np.ndarray) -> np.ndarray:
+    """uint8 mask (255 = camera picture) without the player's plain side bars.
+    Screen grabs differ in width, so the bars are found in each image: columns
+    at the left/right edge that are one flat colour from top to bottom."""
+    H, W = img.shape[:2]
+    body = img[int(0.05 * H):int(0.9 * H)].astype(np.float32)
+    flat = body.std(axis=0).max(axis=1) < BORDER_STD
+    left, right = 0, W
+    while left < W // 10 and flat[left]:
+        left += 1
+    while right > W - W // 10 and flat[right - 1]:
+        right -= 1
+    m = np.zeros((H, W), np.uint8)
+    if left > 0:
+        left += BORDER_MARGIN             # the picture's own edge next to a bar is unreliable
+    if right < W:
+        right -= BORDER_MARGIN
+    m[:, left:right] = 255
+    return m
 
 
 def rect_mask(shape, regions) -> np.ndarray:
@@ -657,7 +680,7 @@ class Detector:
             sx, sy = size[0] / g.shape[1], size[1] / g.shape[0]
             H = np.float64([[sx, 0, 0], [0, sy, 0], [0, 0, 1]])
         warped = cv2.warpPerspective(img, H, size)
-        valid = cv2.warpPerspective(np.full_like(g, 255), H, size, flags=cv2.INTER_NEAREST)
+        valid = cv2.warpPerspective(video_area(img), H, size, flags=cv2.INTER_NEAREST)
         return warped, valid, H
 
     def _state_base(self):
@@ -671,7 +694,7 @@ class Detector:
         base_img = cv2.resize(base_img, None, fx=k, fy=k, interpolation=cv2.INTER_AREA)
         b_kps, b_desc = self.sift.detectAndCompute(cv2.cvtColor(base_img, cv2.COLOR_BGR2GRAY), None)
         ignore = rect_mask(base_img.shape, self.ignore_regions)
-        imgs = {labels[0]: (base_img, np.full(base_img.shape[:2], 255, np.uint8))}
+        imgs = {labels[0]: (base_img, video_area(base_img))}
         for lb in labels[1:]:
             w, v, _ = self._align_to(load_image(self.states[lb]), b_kps, b_desc, base_img.shape, bf)
             imgs[lb] = (w, v)
